@@ -1,0 +1,20 @@
+// Project settings for Zed. tinymist comes from the Nix dev shell (loaded via direnv).
+{
+  "lsp": {
+    "tinymist": {
+      "initialization_options": {
+        "exportPdf": "onSave",
+        // $dir = directory of the compiled file, $name = file name without extension.
+        "outputPath": "$dir/build/$name",
+        "formatterMode": "typstyle",
+        // Zed has no webview, so tinymist serves a live preview over HTTP and opens it in the browser.
+        "preview": {
+          "background": {
+            "enabled": true,
+            "args": ["--data-plane-host=127.0.0.1:23635", "--invert-colors=never", "--open"]
+          }
+        }
+      }
+    }
+  }
+}

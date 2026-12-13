@@ -33,6 +33,9 @@
           libxi
           libxrandr
         ];
+
+        # Fonts for the Typst report template (acmart-style: Libertinus + Inconsolata).
+        typstFonts = [ pkgs.libertinus pkgs.inconsolata ];
       in
       {
         # NB: the `//` must be inside the mkShell argument. Applied to mkShell's
@@ -47,7 +50,13 @@
             pkgs.wasm-pack
             pkgs.wasm-bindgen-cli
             pkgs.pre-commit
+            pkgs.git-lfs
+            pkgs.python3
+            pkgs.typst
+            pkgs.tinymist
           ] ++ runtimeLibs;
+
+          TYPST_FONT_PATHS = pkgs.lib.concatMapStringsSep ":" (f: "${f}/share/fonts") typstFonts;
 
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

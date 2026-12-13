@@ -3,3 +3,5 @@
 .direnv
 .idea
 /out
+/report/*.pdf
+/report/build
