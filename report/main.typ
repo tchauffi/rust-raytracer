@@ -1,31 +1,35 @@
 #import "template.typ": acmart
 
 #show: acmart.with(
-  title: [Comparison of Acceleration structures in,
+  title: [Comparison of Acceleration Structures in Raytracing],
   short-title: [A Physically Based Raytracer in Rust],
   authors: (
-    (name: "Author Name", affiliation: [University], location: [City, Country], email: "author@example.com"),
+    (name: "Pepijn Bakker", affiliation: [Utrecht University], email: "2024713"),
   ),
   conference: [Advanced Graphics, 2026],
   abstract: [
-    #lorem(70)
+    Raytracing is widely used in computer graphics and loved for its realistic results, but it has always been plagued by how demanding it is. Acceleration structures are a common type of optimization that reduces the number of intersection checks by building an object or space hierarchy. In this report, we summarize our process and findings of comparing three such acceleration structures: Bounded Volume Hierarchy (BVH), kD-trees, and octrees. We used `tchauffi/rust-raytracer` as our starting point for implementation. We used construction time, traversal steps and intersection checks  We found that kD-trees perform worse than BVH on all fronts, although the big difference in construction speed is at least partly because of an unoptimal algorithm. (something about octrees here).
   ],
-  ccs: [• *Computing methodologies* → Ray tracing; Rendering.],
-  keywords: ("ray tracing", "path tracing", "acceleration structures"),
 )
 
-= Introduction
-Light transport is governed by the rendering equation @kajiya1986:
-$ L_o (x, omega_o) = L_e (x, omega_o) + integral_Omega f_r (x, omega_i, omega_o) L_i (x, omega_i) (omega_i dot n) dif omega_i $ <eq:rendering>
-We estimate @eq:rendering with Monte Carlo integration, following @pharr2023pbrt.
-#lorem(60)
+= AI disclosure <sec:ai>
+We have used large language models (LLMs) to aid in code implementation, as follows:
+- Loading GLTF scenes 
+- Emissive materials and per-triangle material assignment, to support these GLTF scenes
+- Fixed several rendering inaccuracies (double srgb tonemapping, backfaces rendered incorrectly)
+- Refactoring the code to encapsulate the BVH logic for easier implementation of the other acceleration structures
+- Script for quickly generating repeatable experiment data
+- Heatmap generation
+- Other minor QoL changes
 
-= Related Work
-#lorem(90)
+We also used it to create a Typst template for this report. The report, kD-tree/octree construction and traversal, and metric collection in the shader, were all done by hand, using AI only as an advisory tool and to aid in research.
 
-= Method <sec:method>
-== Acceleration Structures
-#lorem(70)
+= Introduction <sec:intro>
+
+
+= Method
+- Used as a 
+
 
 === Construction.
 #lorem(50)

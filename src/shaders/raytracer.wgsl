@@ -258,21 +258,25 @@ fn scatter_direction_indirect(
         return refracted;
     }
 
+    // backface hits have the normal the wrong way, this fixes that.
+    // this fixes some bugs in the bathroom gltf scene.
+    let facing_normal = select(-normal, normal, dot(incident_dir, normal) < 0.0);
+
     let select_specular = random_float(seed + vec3<u32>(101u, 53u, 29u)) < metallic;
     if (select_specular) {
-        let reflected = reflect(incident_dir, normal);
+        let reflected = reflect(incident_dir, facing_normal);
         var dir = reflected;
         if (roughness > 0.01) {
             let perturb = random_unit_vector(seed + vec3<u32>(7u, 11u, 13u)) * roughness;
             dir = normalize(reflected + perturb);
         }
         // Keep glossy reflections in the upper hemisphere.
-        if (dot(dir, normal) < 0.0) {
+        if (dot(dir, facing_normal) < 0.0) {
             dir = reflected;
         }
         return dir;
     }
-    return cosine_sample_hemisphere(normal, seed);
+    return cosine_sample_hemisphere(facing_normal, seed);
 }
 
 fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
