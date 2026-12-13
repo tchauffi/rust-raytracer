@@ -16,7 +16,14 @@ log = "0.4"
 cfg-if = "1.0"
 exr = "1.72"
 image = "0.25"
-gltf = { version = "1.4.1", default-features = false, features = ["utils", "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume"] }
+gltf = { version = "1.4.1", default-features = false, features = [
+    "utils",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_transmission",
+    "KHR_materials_ior",
+    "KHR_materials_volume",
+    "extensions"
+]}
 
 # Enable wasm_js for getrandom (used by rand) on WASM targets
 [target.'cfg(target_arch = "wasm32")'.dependencies.getrandom]
@@ -49,4 +56,9 @@ web-time = "1.1"
 js-sys = "0.3"
 
 [dev-dependencies]
+criterion = { version = "0.8.2", features = ["html_reports"] }
 tempfile = "3.8"
+
+[[bench]]
+name = "accel_build"
+harness = false
