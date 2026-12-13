@@ -16,7 +16,7 @@ use crate::gpu_scene::{
 };
 use crate::heatmap::{HeatmapMetric, HeatmapPass};
 use crate::material::Material;
-use crate::mesh::{GltfScene, Mesh};
+use crate::mesh::{GltfCamera, GltfScene, Mesh};
 use crate::sphere::Sphere;
 use crate::texture::Texture;
 use crate::vec3::Vec3;
@@ -120,11 +120,24 @@ impl DefaultScene {
     /// renderer's fixed epsilons work regardless of the units the file uses. The file's
     /// camera is moved and scaled along with it.
     pub fn from_glb(width: u32, height: u32, path: &str) -> Result<Self> {
+        Self::from_glb_with_camera(width, height, path, None)
+    }
+
+    /// Like [`Self::from_glb`], but with `camera` (in the file's own coordinates) replacing
+    /// the file's camera when given.
+    pub fn from_glb_with_camera(
+        width: u32,
+        height: u32,
+        path: &str,
+        camera: Option<GltfCamera>,
+    ) -> Result<Self> {
         let GltfScene {
             mut meshes,
             camera: file_camera,
         } = Mesh::scene_from_gltf_file(path)
             .map_err(|err| anyhow!("failed to load glb '{path}': {err}"))?;
+        let source = if camera.is_some() { "the given" } else { "the scene's" };
+        let file_camera = camera.or(file_camera);
 
         let (mut min, mut max) = (
             Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
@@ -151,7 +164,7 @@ impl DefaultScene {
         let camera = match file_camera {
             Some(file_camera) => {
                 let position = file_camera.position * scale + center * -scale;
-                eprintln!("using the scene's camera at {}", file_camera.position);
+                eprintln!("using {source} camera at {}", file_camera.position);
                 Camera::new(
                     position,
                     -file_camera.forward,

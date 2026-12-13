@@ -6,7 +6,8 @@ use clap::{Parser, ValueEnum};
 use rust_raytracer::accel::AccelKind;
 use rust_raytracer::gpu_scene::PixelMetrics;
 use rust_raytracer::heatmap::HeatmapMetric;
-use rust_raytracer::mesh::Mesh;
+use rust_raytracer::mesh::{GltfCamera, Mesh};
+use rust_raytracer::vec3::Vec3;
 use rust_raytracer::raytracer_core::{
     DefaultScene, GpuSceneData, Raytracer, Readback, RenderMode,
     RenderSettings, TraceSchedule, load_environment_rgb, request_device,
@@ -56,6 +57,76 @@ struct Cli {
     /// only the scene's emissive surfaces light it
     #[arg(long)]
     no_sky: bool,
+
+    /// Place the camera here instead of using the file's camera (needs --scene and
+    /// --camera-target; in the file's own coordinates, before it is recentered)
+    #[arg(long, value_name = "X,Y,Z", value_parser = parse_vec3, allow_hyphen_values = true,
+          requires_all = ["scene", "camera_target"])]
+    camera_position: Option<Vec3>,
+
+    /// Point the camera at this point (with --camera-position)
+    #[arg(long, value_name = "X,Y,Z", value_parser = parse_vec3, allow_hyphen_values = true,
+          requires = "camera_position")]
+    camera_target: Option<Vec3>,
+
+    /// Vertical field of view of the --camera-position camera, in degrees
+    #[arg(long, value_name = "DEGREES", default_value_t = 55.0)]
+    camera_fov: f64,
+
+    /// Also write the raw per-pixel metrics to this file: the ASCII magic `PXM1`, then
+    /// width and height as little-endian u32, then per pixel (rows top to bottom, like the
+    /// image) the six u32 fields of `PixelMetrics`, summed over all samples
+    #[arg(long, value_name = "FILE")]
+    metrics_out: Option<std::path::PathBuf>,
+}
+
+/// Writes `pixels` (rows `padded_width` apart, bottom row first) in the `--metrics-out`
+/// format.
+fn write_metrics(
+    path: &std::path::Path,
+    pixels: &[PixelMetrics],
+    width: u32,
+    height: u32,
+    padded_width: u32,
+) -> Result<()> {
+    let mut out = Vec::with_capacity(12 + (width * height) as usize * 24);
+    out.extend_from_slice(b"PXM1");
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    for j in (0..height).rev() {
+        let row = (j * padded_width) as usize;
+        for p in &pixels[row..row + width as usize] {
+            for field in bytemuck::cast_ref::<PixelMetrics, [u32; 6]>(p) {
+                out.extend_from_slice(&field.to_le_bytes());
+            }
+        }
+    }
+    std::fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// Parses `X,Y,Z`.
+fn parse_vec3(value: &str) -> Result<Vec3, String> {
+    let parts: Vec<f64> = value
+        .split(',')
+        .map(|part| part.trim().parse::<f64>().map_err(|err| format!("'{part}': {err}")))
+        .collect::<Result<_, _>>()?;
+    match parts[..] {
+        [x, y, z] => Ok(Vec3::new(x, y, z)),
+        _ => Err(format!("expected X,Y,Z, got {} values", parts.len())),
+    }
+}
+
+impl Cli {
+    /// The camera given with --camera-position / --camera-target, if any.
+    fn camera(&self) -> Option<GltfCamera> {
+        let (position, target) = (self.camera_position?, self.camera_target?);
+        Some(GltfCamera {
+            position,
+            forward: (target - position).normalize(),
+            up: Vec3::new(0.0, 1.0, 0.0),
+            yfov_degrees: Some(self.camera_fov),
+        })
+    }
 }
 
 /// The metric's command-line name, e.g. `traversal-steps`.
@@ -192,7 +263,7 @@ async fn run(options: Cli) -> Result<()> {
 
     // The same default scene as the live renderer (or a glb file), rendered at higher quality.
     let scene = match &options.scene {
-        Some(path) => DefaultScene::from_glb(width, height, path)?,
+        Some(path) => DefaultScene::from_glb_with_camera(width, height, path, options.camera())?,
         None => {
             let original_bunny =
                 Mesh::from_obj_file("data/bunny.obj", DefaultScene::bunny_material())
@@ -200,6 +271,7 @@ async fn run(options: Cli) -> Result<()> {
             DefaultScene::new(width, height, original_bunny)
         }
     };
+    let build_started = Instant::now();
     let mut scene_data = GpuSceneData::new(
         &scene,
         width,
@@ -210,13 +282,15 @@ async fn run(options: Cli) -> Result<()> {
         },
         options.accel,
     );
+    let build_seconds = build_started.elapsed().as_secs_f64();
     if options.no_sky {
         scene_data.uniform.ambient_color[3] = 0.0; // environment strength
     }
     eprintln!(
-        "acceleration structure: {} ({} primitives)",
+        "acceleration structure: {} ({} primitives), scene built in {:.1} ms",
         options.accel.label(),
-        scene_data.uniform.resolution[2]
+        scene_data.uniform.resolution[2],
+        build_seconds * 1e3
     );
 
     let instance = wgpu::Instance::default();
@@ -260,6 +334,7 @@ async fn run(options: Cli) -> Result<()> {
     // that dispatch outlasts the driver's timeout, and either way it starves the desktop.
     let mut schedule = TraceSchedule::new();
     let mut progress = Progress::new();
+    let trace_started = Instant::now();
     raytracer.trace_in_bands_with_progress(
         &device,
         &queue,
@@ -268,9 +343,11 @@ async fn run(options: Cli) -> Result<()> {
         &mut schedule,
         |fraction| progress.update(fraction),
     );
+    let trace_seconds = trace_started.elapsed().as_secs_f64();
     progress.finish();
     eprintln!(
-        "traced in {} GPU jobs, longest {:.1} ms",
+        "traced in {:.3} s, {} GPU jobs, longest {:.1} ms",
+        trace_seconds,
         schedule.jobs,
         schedule.longest_job_seconds * 1e3
     );
@@ -302,6 +379,9 @@ async fn run(options: Cli) -> Result<()> {
     let (primary, bounced) = ray_stats(&per_pixel_metrics);
     primary.report("primary");
     bounced.report("bounced");
+    if let Some(path) = &options.metrics_out {
+        write_metrics(path, &per_pixel_metrics, width, height, padded_width)?;
+    }
 
     // The image readback holds either the render (linear HDR: exposed and sRGB-encoded
     // here, clipping above 1) or, with --heatmap, the heatmap image (linear colours that are

@@ -21,7 +21,7 @@ use rust_raytracer::vec3::Vec3;
 const KINDS: [AccelKind; 2] = [AccelKind::Bvh, AccelKind::KdTree];
 
 /// Scenes at or above this many primitives get fewer samples, so a run stays bounded.
-const LARGE_SCENE: usize = 50_000;
+const LARGE_SCENE: usize = 20_000;
 
 /// `count` small random triangles scattered in a 100³ box, deterministic per `count`.
 fn random_triangles(count: usize) -> Mesh {
@@ -69,7 +69,9 @@ fn load_scenes() -> Vec<(String, Vec<BuildPrimitive>)> {
         ("cornell_caustic", || {
             Mesh::from_glb_file("data/cornell_caustic_extended.gltf")
         }),
-        ("bathroom", || Mesh::from_glb_file("data/bathroom_core.gltf")),
+        ("bathroom", || {
+            Mesh::from_glb_file("data/bathroom_core.gltf")
+        }),
     ];
     for (name, load) in files {
         match load() {
@@ -93,7 +95,7 @@ fn accel_build(c: &mut Criterion) {
         group.throughput(Throughput::Elements(primitives.len() as u64));
         if primitives.len() >= LARGE_SCENE {
             group.sample_size(10);
-            group.measurement_time(Duration::from_secs(20));
+            group.measurement_time(Duration::from_secs(50));
         }
         for kind in KINDS {
             group.bench_with_input(

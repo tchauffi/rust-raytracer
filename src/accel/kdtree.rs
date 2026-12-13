@@ -1,6 +1,8 @@
 //! No acceleration structure: `shaders/accel/linear.wgsl` tests every primitive. A baseline,
 //! and the smallest example of a builder.
 
+use std::ops::Bound;
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::aabb::Aabb;
@@ -125,7 +127,7 @@ fn bound_edges(axis: usize, prim_nums: &[u32], primitives: &[BuildPrimitive]) ->
             edge_type: EdgeType::End,
         });
     }
-    edges.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.edge_type.cmp(&b.edge_type)));
+    edges.sort_unstable_by(|a, b| a.t.total_cmp(&b.t).then(a.edge_type.cmp(&b.edge_type)));
     edges
 }
 
