@@ -14,7 +14,7 @@ struct KdTodo {
 @group(0) @binding(4) var<storage, read> kd_data: array<u32>;
 
 const KD_NODES_START: u32 = 8u;
-const KD_STACK_SIZE: u32 = 64u;
+const KD_MAX_STACK_SIZE: u32 = 64u;
 
 fn kd_node(i: u32) -> KdNode {
     let w = KD_NODES_START + 2u * i;
@@ -52,7 +52,7 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     }
 
     let index_offset = scene.accel_info.y;
-    var stack: array<KdTodo, KD_STACK_SIZE>;
+    var stack: array<KdTodo, KD_MAX_STACK_SIZE>;
     var stack_size = 0u;
     var node_index = 0u;
 
@@ -88,7 +88,7 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
             } else {
                 // push the second child onto the job stack, then proceed
                 // with the first child.
-                if (stack_size < KD_STACK_SIZE) { // this is always true in practice.
+                if (stack_size < KD_MAX_STACK_SIZE) { // this is always true in practice.
                     stack[stack_size] = KdTodo(second, t_plane, t_max);
                     stack_size = stack_size + 1u;
                 }
@@ -108,8 +108,8 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
             }
         } else {
             for (var i = 0u; i < n; i = i + 1u) {
-                let prim = kd_data[index_offset + node.a + i];
-                let hit = intersect_primitive(origin, dir, primitives[prim]);
+                let primitive_id = kd_data[index_offset + node.a + i];
+                let hit = intersect_primitive(origin, dir, primitives[primitive_id]);
                 if (hit.hit && hit.dist < closest_hit.dist) {
                     closest_hit = hit;
                 }

@@ -1,12 +1,9 @@
-//! No acceleration structure: `shaders/accel/linear.wgsl` tests every primitive. A baseline,
-//! and the smallest example of a builder.
+//! Acceleration structure KdTree
 
 use std::ops::Bound;
 
 use bytemuck::{Pod, Zeroable};
-
 use crate::aabb::Aabb;
-
 use super::{AccelData, BuildPrimitive};
 
 // https://pbr-book.org/3ed-2018/Primitives_and_Intersection_Acceleration/Kd-Tree_Accelerator
@@ -49,6 +46,9 @@ pub fn build(primitives: &[BuildPrimitive]) -> AccelData {
     }
     let index_offset = data.len() as u32;
     data.extend(&primitive_indices);
+
+    //let printdata = &bounds;
+    //eprintln!("len: {}, data: {:?}", nodes.len(), printdata);
 
     AccelData {
         primitives: primitives.iter().map(|p| p.primitive).collect(),

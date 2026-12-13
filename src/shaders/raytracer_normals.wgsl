@@ -151,6 +151,10 @@ fn no_hit() -> HitInfo {
     return HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false);
 }
 
+fn debug_hit(dir: vec3<f32>, color: vec3<f32>) -> HitInfo {
+    return HitInfo(0.0, dir, color, true);
+}
+
 fn trace_ray(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     return accel_trace(origin, dir);
 }

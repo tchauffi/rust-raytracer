@@ -32,3 +32,15 @@ fn make_safe_dir(dir: vec3<f32>) -> vec3<f32> {
     let adjust_z = select(0.0, sign_z * eps, abs(dir.z) < eps);
     return vec3<f32>(dir.x + adjust_x, dir.y + adjust_y, dir.z + adjust_z);
 }
+
+// Slab test. Returns the entry distance, or LARGE_DISTANCE if the ray misses the box.
+fn aabb_entry_distance(origin: vec3<f32>, inv_dir: vec3<f32>, bounds_min: vec3<f32>, bounds_max: vec3<f32>) -> f32 {
+    let t1 = (bounds_min - origin) * inv_dir;
+    let t2 = (bounds_max - origin) * inv_dir;
+    let tmin = max(max(min(t1.x, t2.x), min(t1.y, t2.y)), min(t1.z, t2.z));
+    let tmax = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), max(t1.z, t2.z));
+    if (tmax >= max(tmin, 0.0)) {
+        return  max(tmin, 0.0);
+    }
+    return LARGE_DISTANCE;
+}

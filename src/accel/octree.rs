@@ -1,0 +1,248 @@
+//! Acceleration structure Octree.
+//! The bounding box is subdivided in even octants recursively.
+//! More primitives in an area means more recursion.
+
+use bytemuck::{Pod, Zeroable};
+use crate::aabb::Aabb;
+use super::{AccelData, BuildPrimitive};
+
+// Max depth of 21 in 3 dimensions fits nicely inside u64, so don't go higher than 21 here.
+const MAX_DEPTH: u8 = 21;
+const GRID_SIZE: u32 = 1 << MAX_DEPTH;
+const MAX_LEAF_SIZE: usize = 4;
+
+struct MortonPrimitive {
+    morton: u64,
+    primitive_index: u32,
+    bounds: Aabb,
+}
+
+// The node struct
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct GpuOctreeNode {
+    pub min: [f32; 4],
+    pub max: [f32; 4],
+
+    pub child_mask: u32,
+    pub first_child: u32,
+    pub first_primitive: u32,
+    pub primitive_count: u32,
+}
+
+// The build function. Creates AccelData to send to GPU
+pub fn build(primitives: &[BuildPrimitive]) -> AccelData {
+    let bounds = primitives.iter().map(|p| p.bounds()).collect::<Aabb>();
+
+    let mut nodes: Vec<GpuOctreeNode> = Vec::new();
+    let mut primitive_indices: Vec<u32> = Vec::new();
+
+    let morton_primitives = sorted_morton_primitives(bounds, primitives);
+
+    build_tree(
+        &morton_primitives,
+        &mut nodes,
+        &mut primitive_indices,
+        0,
+        morton_primitives.len(),
+        0,
+    );
+
+    let mut data: Vec<u32> = Vec::with_capacity(nodes.len() * 12 + primitive_indices.len());
+    for n in &nodes {
+        data.extend(n.min.map(f32::to_bits));
+        data.extend(n.max.map(f32::to_bits));
+        data.push(n.child_mask);
+        data.push(n.first_child);
+        data.push(n.first_primitive);
+        data.push(n.primitive_count);
+    }
+    let index_offset = data.len() as u32;
+    data.extend(&primitive_indices);
+
+    AccelData {
+        primitives: primitives.iter().map(|p| p.primitive).collect(),
+        data: bytemuck::cast_slice(&data).to_vec(),
+        info: [nodes.len() as u32, index_offset, 0, 0],
+    }
+}
+
+// Converts every primitive to Morton format and sorts
+fn sorted_morton_primitives(bounds: Aabb, primitives: &[BuildPrimitive]) -> Vec<MortonPrimitive> {
+    let mut morton_primitives = Vec::with_capacity(primitives.len());
+
+    for (i, primitive) in primitives.iter().enumerate() {
+        let centroid = primitive.centroid;
+
+        let x = quantize(
+            centroid.x,
+            bounds.min.x,
+            bounds.max.x,
+        );
+
+        let y = quantize(
+            centroid.y,
+            bounds.min.y,
+            bounds.max.y,
+        );
+
+        let z = quantize(
+            centroid.z,
+            bounds.min.z,
+            bounds.max.z,
+        );
+
+        let morton = morton_encode(x, y, z);
+
+        morton_primitives.push(MortonPrimitive {
+            morton,
+            primitive_index: i as u32,
+            bounds: primitive.bounds(),
+        });
+    }
+
+    morton_primitives.sort_by_key(|p| p.morton);
+
+    morton_primitives
+}
+
+// Builds the octree recursively
+fn build_tree(
+    mortons: &[MortonPrimitive],
+    nodes: &mut Vec<GpuOctreeNode>,
+    primitive_indices: &mut Vec<u32>,
+    start: usize,
+    end: usize,
+    level: u8,
+) -> (u32, Aabb) {
+    let primitive_count = end - start;
+
+    // Stop dividing nodes if number of primitives becomes too small or depth gets too big
+    if primitive_count <= MAX_LEAF_SIZE || level >= MAX_DEPTH {
+        // Get union of primitive bounds and store it
+        // This way empty space is discarded
+        let mut bounds = mortons[start].bounds;
+        for i in (start + 1)..end {
+            bounds = bounds.union(mortons[i].bounds);
+        }
+
+        let first_primitive = primitive_indices.len() as u32;
+
+        for i in start..end {
+            primitive_indices.push(mortons[i].primitive_index);
+        }
+
+        let node_index = nodes.len() as u32;
+
+        // Push undivided node
+        nodes.push(GpuOctreeNode {
+            min: [bounds.min.x as f32, bounds.min.y as f32, bounds.min.z as f32, 0.0],
+            max: [bounds.max.x as f32, bounds.max.y as f32, bounds.max.z as f32, 0.0],
+            child_mask: 0,
+            first_child: 0,
+            first_primitive,
+            primitive_count: primitive_count as u32,
+        });
+
+        return (node_index, bounds);
+    }
+
+    let shift = 3 * (MAX_DEPTH - level - 1);
+    let mut ranges = [None; 8];
+
+    let mut i = start;
+    while i < end {
+        let child = ((mortons[i].morton >> shift) & 0b111) as usize;
+        let range_start = i;
+        i += 1;
+
+        while i < end {
+            let next = ((mortons[i].morton >> shift) & 0b111) as usize;
+            if next != child {
+                break;
+            }
+            i += 1;
+        }
+
+        ranges[child] = Some((range_start, i));
+    }
+
+    let node_index = nodes.len() as u32;
+
+    // Push placeholder to reserve the space in the Vec, will be edited later
+    nodes.push(GpuOctreeNode {
+        min: [0.0, 0.0, 0.0, 0.0],
+        max: [0.0, 0.0, 0.0, 0.0],
+        child_mask: 0,
+        first_child: 0,
+        first_primitive: 0,
+        primitive_count: 0,
+    });
+
+    let mut mask = 0u32;
+    let first_child = nodes.len() as u32;
+    let mut child_bounds = None;
+
+    // Recurse for every child node
+    for child_id in 0..8 {
+        if let Some((begin, finish)) = ranges[child_id] {
+            mask |= 1 << child_id;
+
+            let (_, bounds) = build_tree(
+                mortons,
+                nodes,
+                primitive_indices,
+                begin,
+                finish,
+                level + 1,
+            );
+
+            child_bounds = Some(match child_bounds {
+                None => bounds,
+                Some(existing) => bounds.union(existing),
+            });
+        }
+    }
+
+    let bounds = child_bounds.unwrap();
+
+    // Update node value
+    nodes[node_index as usize] = GpuOctreeNode {
+        min: [bounds.min.x as f32, bounds.min.y as f32, bounds.min.z as f32, 0.0],
+        max: [bounds.max.x as f32, bounds.max.y as f32, bounds.max.z as f32, 0.0],
+        child_mask: mask,
+        first_child,
+        first_primitive: 0,
+        primitive_count: 0,
+    };
+
+    (node_index, bounds)
+}
+
+// Convert our f64 coordinates to u32 for Morton
+fn quantize(value: f64, min: f64, max: f64) -> u32 {
+    let normalized = ((value - min) / (max - min))
+        .clamp(0.0, 1.0);
+
+    (normalized * ((GRID_SIZE - 1) as f64)) as u32
+}
+
+// Add zeroes in between bits: abc -> 00a00b00c = a00b00c
+fn split_by_3(mut x: u64) -> u64 {
+    x &= 0x1fffff;
+
+    x = (x | x << 32) & 0x1f00000000ffff;
+    x = (x | x << 16) & 0x1f0000ff0000ff;
+    x = (x | x << 8)  & 0x100f00f00f00f00f;
+    x = (x | x << 4)  & 0x10c30c30c30c30c3;
+    x = (x | x << 2)  & 0x1249249249249249;
+
+    x
+}
+
+// Creates a unique u64 key for every point in space
+fn morton_encode(x: u32, y: u32, z: u32) -> u64 {
+    split_by_3(x as u64)
+        | (split_by_3(y as u64) << 1)
+        | (split_by_3(z as u64) << 2)
+}

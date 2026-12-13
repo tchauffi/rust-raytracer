@@ -30,6 +30,7 @@
 pub mod bvh;
 pub mod kdtree;
 pub mod linear;
+pub mod octree;
 
 use crate::aabb::Aabb;
 
@@ -85,10 +86,12 @@ pub enum AccelKind {
     KdTree,
     /// No acceleration structure: test every primitive
     Linear,
+    /// Octree
+    Octree,
 }
 
 impl AccelKind {
-    pub const ALL: [AccelKind; 3] = [Self::Bvh, Self::KdTree, Self::Linear];
+    pub const ALL: [AccelKind; 4] = [Self::Bvh, Self::KdTree, Self::Linear, Self::Octree];
 
     /// Human-readable name, for UI.
     pub fn label(self) -> &'static str {
@@ -96,6 +99,7 @@ impl AccelKind {
             Self::Bvh => "BVH (SAH)",
             Self::KdTree => "kD-tree (SAH)",
             Self::Linear => "No acceleration",
+            Self::Octree => "Octree (SAH)",
         }
     }
 
@@ -105,6 +109,7 @@ impl AccelKind {
             Self::Bvh => bvh::build(primitives),
             Self::KdTree => kdtree::build(primitives),
             Self::Linear => linear::build(primitives),
+            Self::Octree => octree::build(primitives),
         }
     }
 
@@ -114,6 +119,7 @@ impl AccelKind {
             Self::Bvh => include_str!("../shaders/accel/bvh.wgsl"),
             Self::KdTree => include_str!("../shaders/accel/kdtree.wgsl"),
             Self::Linear => include_str!("../shaders/accel/linear.wgsl"),
+            Self::Octree => include_str!("../shaders/accel/octree.wgsl"),
         }
     }
 }

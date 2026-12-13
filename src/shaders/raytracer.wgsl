@@ -413,6 +413,10 @@ fn no_hit() -> HitInfo {
     return HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0), 0.0, 1.5, false, 0.0, 0.0);
 }
 
+fn debug_hit(dir: vec3<f32>, color: vec3<f32>) -> HitInfo {
+    return HitInfo(0.0, dir, color, true, 0.5, 0.5, 0.5, vec3<f32>(0.5), 0.0, 1.5, false, 0.0, 0.0);
+}
+
 // `primary`: a camera ray (counted separately from bounced rays in the metrics).
 fn trace_ray(origin: vec3<f32>, dir: vec3<f32>, primary: bool) -> HitInfo {
     ray_counters = RayCounters(0u, 0u);
