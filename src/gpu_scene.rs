@@ -46,6 +46,9 @@ pub struct GpuMaterial {
     pub color: [f32; 4],    // xyz: color, w: unused
     pub params: [f32; 4], // x: roughness, y: metallic, z: material_type (0 diffuse, 1 metallic, 2 glass), w: base color texture layer (-1 = none)
     pub emissive: [f32; 4], // xyz: emitted radiance, w: unused
+    /// x: transmission (probability of the glass lobe), y: index of refraction,
+    /// z: thin-walled (1) or solid (0), w: unused.
+    pub transmission: [f32; 4],
 }
 
 #[repr(C)]
@@ -61,22 +64,31 @@ pub struct SceneUniform {
     pub ambient_color: [f32; 4],
     pub render_config: [u32; 4], // samples_per_pixel, max_bounces, padded_width_in_pixels, frame_seed
     pub accel_info: [u32; 4],    // `AccelData::info` of the current acceleration structure
+    /// x: first image row traced by a dispatch, y: row count (0 = every row). See
+    /// `Raytracer::encode_render_rows`.
+    pub row_range: [u32; 4],
 }
 
 /// Per-pixel metrics written by `raytracer.wgsl` (binding 7), one entry per pixel
 /// in the same padded row layout as the image buffer. Must match the WGSL
-/// `PixelMetrics` struct field-for-field. All counters are summed over every
-/// sample and bounce of the pixel.
+/// `PixelMetrics` struct field-for-field. Counters are summed over every sample of the
+/// pixel, separately for primary rays (from the camera) and bounced rays (all later path
+/// segments); divide by the matching ray count for per-ray averages.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct PixelMetrics {
-    /// Acceleration structure traversal steps: nodes visited (see `shaders/accel/common.wgsl`).
-    pub traversal_steps: u32,
-    /// Ray-primitive intersection checks (triangles + spheres).
-    pub isect_checks: u32,
-    /// Ray traversals: one per `trace_ray` call (primary and bounce rays). The
-    /// denominator for per-ray averages such as `isect_checks / ray_traversals`.
-    pub ray_traversals: u32,
+    /// Acceleration structure nodes visited by primary rays (see `shaders/accel/common.wgsl`).
+    pub primary_traversal_steps: u32,
+    /// Ray-primitive intersection tests (triangles + spheres) by primary rays.
+    pub primary_isect_checks: u32,
+    /// Primary rays traced.
+    pub primary_rays: u32,
+    /// Nodes visited by bounced rays.
+    pub bounce_traversal_steps: u32,
+    /// Intersection tests by bounced rays.
+    pub bounce_isect_checks: u32,
+    /// Bounced rays traced.
+    pub bounce_rays: u32,
 }
 
 impl SceneUniform {
@@ -120,6 +132,23 @@ pub fn material_to_gpu(material: &Material) -> GpuMaterial {
             -1.0,
         ],
         emissive: vec3_to_array(material.emissive, 0.0),
+        transmission: [
+            dielectric_probability(material) as f32,
+            material.ior as f32,
+            if material.thin_walled { 1.0 } else { 0.0 },
+            0.0,
+        ],
+    }
+}
+
+/// Probability that a hit takes the glass (refraction) lobe. The metallic part never
+/// transmits, so glTF's transmission applies to the remaining `1 - metallic` (the shader
+/// then picks the metal lobe with probability `metallic` among the rest, which slightly
+/// over-weights metal for materials that are both; those are rare).
+fn dielectric_probability(material: &Material) -> f64 {
+    match material.material_type {
+        MaterialType::Dielectric => material.transmission * (1.0 - material.metallic.clamp(0.0, 1.0)),
+        _ => 0.0,
     }
 }
 
@@ -239,9 +268,11 @@ pub fn camera_frame(camera: &Camera) -> (Vec3, Vec3, Vec3) {
     let half_height = (theta / 2.0).tan();
     let half_width = aspect_ratio * half_height;
 
+    // `look_direction` is the backward vector, so `w` points forward (into the image).
+    // `u` must point to the viewer's right (image x grows rightward) and `v` up.
     let w = (-camera.look_direction).normalize();
-    let u = camera.up.cross(&w).normalize();
-    let v = w.cross(&u);
+    let u = w.cross(&camera.up).normalize();
+    let v = u.cross(&w);
 
     let lower_left_corner = camera.position - u * half_width - v * half_height + w;
     let horizontal = u * (2.0 * half_width);

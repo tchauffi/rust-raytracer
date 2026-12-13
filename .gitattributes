@@ -1,2 +1,6 @@
 *.obj filter=lfs diff=lfs merge=lfs -text
 *.exr filter=lfs diff=lfs merge=lfs -text
+data/cornell_caustic.bin filter=lfs diff=lfs merge=lfs -text
+data/bathroom.bin filter=lfs diff=lfs merge=lfs -text
+data/rogland_sunset_4k.exr filter=lfs diff=lfs merge=lfs -text
+data/vignaioli_night_2k.exr filter=lfs diff=lfs merge=lfs -text

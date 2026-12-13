@@ -1,12 +1,24 @@
 // Shared by raytracer.wgsl, raytracer_normals.wgsl and heatmap.wgsl (prepended at compile time, see
 // src/raytracer_core.rs and src/heatmap.rs). Must match `PixelMetrics` in
-// src/gpu_scene.rs field-for-field: 3 x u32 = 12 bytes, so the array stride is 12
+// src/gpu_scene.rs field-for-field: 6 x u32 = 24 bytes, so the array stride is 24
 // with no padding.
 //
-// Per-pixel metrics, summed over all samples and bounces of the pixel.
+// Per-pixel metrics, summed over all samples of the pixel and split by ray kind: primary
+// rays (from the camera) and bounced rays (every later segment). Dividing a count by its
+// ray count gives the average per ray.
 struct PixelMetrics {
-    traversal_steps: u32, // acceleration structure nodes visited
-    isect_checks: u32,    // ray-primitive intersection tests
-    ray_traversals: u32,  // trace_ray calls
+    primary_traversal_steps: u32, // acceleration structure nodes visited by primary rays
+    primary_isect_checks: u32,    // ray-primitive intersection tests by primary rays
+    primary_rays: u32,            // primary rays traced
+    bounce_traversal_steps: u32,  // same for bounced rays
+    bounce_isect_checks: u32,
+    bounce_rays: u32,
 }
 
+// The work of the ray currently being traced. The acceleration structure and the
+// intersection routines count into this; `trace_ray` resets it per ray and adds it to the
+// pixel's primary or bounce totals.
+struct RayCounters {
+    traversal_steps: u32,
+    isect_checks: u32,
+}

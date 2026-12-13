@@ -22,31 +22,31 @@ pub const HEATMAP_SHADER: &str = concat!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(clap::ValueEnum))]
 pub enum HeatmapMetric {
-    /// Acceleration structure nodes visited
-    TraversalSteps = 0,
-    /// Ray-primitive intersection tests
-    IsectChecks = 1,
-    /// Rays traced (primary + bounces)
-    RayTraversals = 2,
-    /// Intersection tests per ray traced
-    IsectPerTraversal = 3,
+    /// Acceleration structure nodes visited per primary (camera) ray
+    PrimaryTraversalSteps = 0,
+    /// Ray-primitive intersection tests per primary (camera) ray
+    PrimaryIsectChecks = 1,
+    /// Acceleration structure nodes visited per bounced ray
+    BounceTraversalSteps = 2,
+    /// Ray-primitive intersection tests per bounced ray
+    BounceIsectChecks = 3,
 }
 
 impl HeatmapMetric {
     pub const ALL: [HeatmapMetric; 4] = [
-        Self::TraversalSteps,
-        Self::IsectChecks,
-        Self::RayTraversals,
-        Self::IsectPerTraversal,
+        Self::PrimaryTraversalSteps,
+        Self::PrimaryIsectChecks,
+        Self::BounceTraversalSteps,
+        Self::BounceIsectChecks,
     ];
 
     /// Human-readable name, for UI.
     pub fn label(self) -> &'static str {
         match self {
-            Self::TraversalSteps => "Traversal steps (nodes visited)",
-            Self::IsectChecks => "Intersection checks",
-            Self::RayTraversals => "Rays traced",
-            Self::IsectPerTraversal => "Intersection checks per ray",
+            Self::PrimaryTraversalSteps => "Traversal steps per primary ray",
+            Self::PrimaryIsectChecks => "Intersection tests per primary ray",
+            Self::BounceTraversalSteps => "Traversal steps per bounced ray",
+            Self::BounceIsectChecks => "Intersection tests per bounced ray",
         }
     }
 }

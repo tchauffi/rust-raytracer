@@ -27,11 +27,25 @@ pub struct Mesh {
     pub base_color_texture: Option<Arc<TextureImage>>,
 }
 
-/// Decodes an image embedded in the GLB (cached per image). Images that are external files
-/// or fail to decode yield `None`, so the mesh falls back to its base color.
-fn load_gltf_image(
+/// Parses a `.glb` or `.gltf`. Files often list material extensions (clearcoat,
+/// transmission, ...) as *required*, and the `gltf` crate rejects any it doesn't know. The
+/// renderer only reads the base PBR values anyway, so drop that list and validate the rest.
+fn parse_gltf(data: &[u8]) -> Result<gltf::Gltf, gltf::Error> {
+    let gltf::Gltf { document, blob } = gltf::Gltf::from_slice_without_validation(data)?;
+    let mut json = document.into_json();
+    json.extensions_required.clear();
+    Ok(gltf::Gltf {
+        document: gltf::Document::from_json(json)?,
+        blob,
+    })
+}
+
+/// Decodes an image stored in one of the glTF's buffers (cached per image). Images that are
+/// separate image files or fail to decode yield `None`, so the mesh falls back to its base
+/// color.
+fn load_gltf_image<'s>(
     image: &gltf::Image,
-    blob: Option<&[u8]>,
+    buffer_data: &impl for<'b> Fn(gltf::Buffer<'b>) -> Option<&'s [u8]>,
     cache: &mut ImageCache,
 ) -> Option<Arc<TextureImage>> {
     cache
@@ -40,10 +54,7 @@ fn load_gltf_image(
             let gltf::image::Source::View { view, .. } = image.source() else {
                 return None;
             };
-            if !matches!(view.buffer().source(), gltf::buffer::Source::Bin) {
-                return None;
-            }
-            let bytes = blob?.get(view.offset()..view.offset() + view.length())?;
+            let bytes = buffer_data(view.buffer())?.get(view.offset()..view.offset() + view.length())?;
             let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
             Some(Arc::new(TextureImage {
                 width: decoded.width(),
@@ -154,9 +165,30 @@ impl Mesh {
         Self::from_obj_reader(reader, material)
     }
 
-    /// Loads every triangle mesh from a binary glTF (`.glb`) file. See [`Self::from_glb_bytes`].
+    /// Loads every triangle mesh from a glTF file: a `.glb`, or a `.gltf` whose buffers are
+    /// separate files (e.g. `scene.bin`) next to it. See [`Self::from_glb_bytes`].
     pub fn from_glb_file(file_path: &str) -> Result<Vec<Self>, Box<dyn std::error::Error>> {
-        Self::from_glb_bytes(&std::fs::read(file_path)?)
+        Ok(Self::scene_from_gltf_file(file_path)?.meshes)
+    }
+
+    /// Like [`Self::from_glb_file`], plus the scene's camera, if it has one.
+    pub fn scene_from_gltf_file(file_path: &str) -> Result<GltfScene, Box<dyn std::error::Error>> {
+        let path = std::path::Path::new(file_path);
+        let gltf = parse_gltf(&std::fs::read(path)?)?;
+        let dir = path.parent().unwrap_or(std::path::Path::new(""));
+        let mut external = Vec::new();
+        for buffer in gltf.buffers() {
+            external.push(match buffer.source() {
+                gltf::buffer::Source::Uri(uri) if !uri.starts_with("data:") => {
+                    let buffer_path = dir.join(uri);
+                    let bytes = std::fs::read(&buffer_path)
+                        .map_err(|err| format!("{}: {err}", buffer_path.display()))?;
+                    Some(bytes)
+                }
+                _ => None,
+            });
+        }
+        Self::from_gltf(&gltf, &external)
     }
 
     /// Loads every triangle mesh from the bytes of a binary glTF (`.glb`).
@@ -165,14 +197,27 @@ impl Mesh {
     /// the result can be handed straight to the renderer. The material comes from the
     /// primitive's PBR base color, roughness and metallic factors (textures, animations,
     /// skinning and morph targets are ignored). Only the geometry embedded in the GLB is
-    /// read; external `.bin` files are not supported.
+    /// read; for external `.bin` files use [`Self::from_glb_file`].
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn from_glb_bytes(data: &[u8]) -> Result<Vec<Self>, Box<dyn std::error::Error>> {
-        let gltf = gltf::Gltf::from_slice(data)?;
+        Ok(Self::scene_from_glb_bytes(data)?.meshes)
+    }
+
+    /// Like [`Self::from_glb_bytes`], plus the scene's camera, if it has one.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn scene_from_glb_bytes(data: &[u8]) -> Result<GltfScene, Box<dyn std::error::Error>> {
+        Self::from_gltf(&parse_gltf(data)?, &[])
+    }
+
+    /// `external[i]` holds the contents of buffer `i` if it is a separate file.
+    fn from_gltf(
+        gltf: &gltf::Gltf,
+        external: &[Option<Vec<u8>>],
+    ) -> Result<GltfScene, Box<dyn std::error::Error>> {
         let blob = gltf.blob.as_deref();
         let buffer_data = |buffer: gltf::Buffer| match buffer.source() {
             gltf::buffer::Source::Bin => blob,
-            gltf::buffer::Source::Uri(_) => None,
+            gltf::buffer::Source::Uri(_) => external.get(buffer.index())?.as_deref(),
         };
 
         let scene = gltf
@@ -181,6 +226,8 @@ impl Mesh {
             .ok_or("glb contains no scene")?;
 
         let mut meshes = Vec::new();
+        // (node index, camera): the camera node that comes first in the file wins.
+        let mut camera: Option<(usize, GltfCamera)> = None;
         let mut images = ImageCache::new();
         let mut stack: Vec<(gltf::Node, Mat4)> =
             scene.nodes().map(|node| (node, IDENTITY)).collect();
@@ -189,13 +236,17 @@ impl Mesh {
             for child in node.children() {
                 stack.push((child, world));
             }
+            if let Some(gltf_camera) = node.camera()
+                && camera.as_ref().is_none_or(|(index, _)| node.index() < *index)
+            {
+                camera = Some((node.index(), GltfCamera::from_node(&gltf_camera, &world)));
+            }
             if let Some(mesh) = node.mesh() {
                 for primitive in mesh.primitives() {
                     if let Some(loaded) = Self::from_gltf_primitive(
                         &primitive,
                         &world,
                         buffer_data,
-                        blob,
                         &mut images,
                     )? {
                         meshes.push(loaded);
@@ -203,7 +254,10 @@ impl Mesh {
                 }
             }
         }
-        Ok(meshes)
+        Ok(GltfScene {
+            meshes,
+            camera: camera.map(|(_, camera)| camera),
+        })
     }
 
     /// `None` for primitives that are not triangle lists or have no positions.
@@ -211,13 +265,12 @@ impl Mesh {
         primitive: &gltf::Primitive,
         world: &Mat4,
         buffer_data: impl Clone + for<'b> Fn(gltf::Buffer<'b>) -> Option<&'s [u8]>,
-        blob: Option<&[u8]>,
         images: &mut ImageCache,
     ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         if primitive.mode() != gltf::mesh::Mode::Triangles {
             return Ok(None);
         }
-        let reader = primitive.reader(buffer_data);
+        let reader = primitive.reader(buffer_data.clone());
         let Some(positions) = reader.read_positions() else {
             if primitive.get(&gltf::Semantic::Positions).is_some() {
                 return Err("glb geometry is not embedded in the file".into());
@@ -267,6 +320,21 @@ impl Mesh {
             pbr.roughness_factor() as f64,
             pbr.metallic_factor() as f64,
         );
+        // Glass: KHR_materials_transmission (+ _ior). Without KHR_materials_volume (or with
+        // zero thickness) the glTF spec treats the surface as thin-walled.
+        let gltf_material = primitive.material();
+        let transmission = gltf_material
+            .transmission()
+            .map_or(0.0, |t| t.transmission_factor() as f64);
+        let material = if transmission > 0.0 {
+            let ior = gltf_material.ior().unwrap_or(crate::material::DEFAULT_IOR as f32) as f64;
+            let thin_walled = gltf_material
+                .volume()
+                .is_none_or(|volume| volume.thickness_factor() <= 0.0);
+            material.with_transmission(transmission, ior, thin_walled)
+        } else {
+            material
+        };
         let strength = primitive.material().emissive_strength().unwrap_or(1.0);
         let [er, eg, eb] = primitive.material().emissive_factor();
         let material = material.with_emissive(Vec3::new(
@@ -278,7 +346,7 @@ impl Mesh {
         let mut mesh = Mesh::new(vertices, faces, normals, texture_coords, material);
         if !mesh.texture_coords.is_empty() {
             mesh.base_color_texture = base_color_info
-                .and_then(|info| load_gltf_image(&info.texture().source(), blob, images));
+                .and_then(|info| load_gltf_image(&info.texture().source(), &buffer_data, images));
         }
         if mesh.normals.is_empty() {
             mesh.compute_normals();
@@ -357,6 +425,39 @@ impl Mesh {
             if counts[i] > 0 {
                 self.normals[i] = (self.normals[i] / counts[i] as f64).normalize();
             }
+        }
+    }
+}
+
+/// The meshes and camera of a glTF scene.
+pub struct GltfScene {
+    pub meshes: Vec<Mesh>,
+    /// The scene's camera; if it has several, the one whose node comes first in the file.
+    pub camera: Option<GltfCamera>,
+}
+
+/// A camera from a glTF scene, in world space (node transforms applied).
+#[derive(Clone, Copy, Debug)]
+pub struct GltfCamera {
+    pub position: Vec3,
+    /// Unit view direction (the node's -Z axis).
+    pub forward: Vec3,
+    /// Unit up vector (the node's +Y axis).
+    pub up: Vec3,
+    /// Vertical field of view in degrees; `None` for orthographic cameras.
+    pub yfov_degrees: Option<f64>,
+}
+
+impl GltfCamera {
+    fn from_node(camera: &gltf::Camera, world: &Mat4) -> Self {
+        GltfCamera {
+            position: transform_point(world, Vec3::new(0.0, 0.0, 0.0)),
+            forward: transform_vector(world, Vec3::new(0.0, 0.0, -1.0)).normalize(),
+            up: transform_vector(world, Vec3::new(0.0, 1.0, 0.0)).normalize(),
+            yfov_degrees: match camera.projection() {
+                gltf::camera::Projection::Perspective(p) => Some((p.yfov() as f64).to_degrees()),
+                gltf::camera::Projection::Orthographic(_) => None,
+            },
         }
     }
 }

@@ -1,3 +1,6 @@
+use std::io::IsTerminal;
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, ValueEnum};
 use rust_raytracer::accel::AccelKind;
@@ -5,9 +8,10 @@ use rust_raytracer::gpu_scene::PixelMetrics;
 use rust_raytracer::heatmap::HeatmapMetric;
 use rust_raytracer::mesh::Mesh;
 use rust_raytracer::raytracer_core::{
-    DefaultScene, GpuSceneData, Raytracer, Readback, RenderMode, RenderSettings,
-    load_environment_rgb, request_device,
+    DefaultScene, GpuSceneData, Raytracer, Readback, RenderMode,
+    RenderSettings, TraceSchedule, load_environment_rgb, request_device,
 };
+use rust_raytracer::tonemap::{exposure_scale, linear_to_srgb};
 
 // Same default environment map as the live raytracer
 const ENV_MAP_PATH: &str = "data/rogland_sunset_4k.exr";
@@ -33,6 +37,25 @@ struct Cli {
     /// kill the long-running dispatch)
     #[arg(long, value_name = "N", default_value_t = 256)]
     samples: u32,
+
+    /// Maximum path segments traced per sample. Light seen through glass or water needs
+    /// more (camera -> water -> floor -> water -> light is 4)
+    #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
+    bounces: u32,
+
+    /// Exposure in stops (EV); values still above 1 afterwards clip
+    #[arg(
+        long,
+        value_name = "EV",
+        default_value_t = 0.0,
+        allow_hyphen_values = true
+    )]
+    exposure: f32,
+
+    /// Disable the environment map (sky): it emits no light and the background is black, so
+    /// only the scene's emissive surfaces light it
+    #[arg(long)]
+    no_sky: bool,
 }
 
 /// The metric's command-line name, e.g. `traversal-steps`.
@@ -43,53 +66,129 @@ fn metric_name(metric: HeatmapMetric) -> String {
         .unwrap_or_default()
 }
 
+/// A one-line progress display on stderr (percentage, elapsed, estimated time left),
+/// redrawn at most ten times a second. Silent when stderr is not a terminal, so logs and
+/// redirected output stay clean.
+struct Progress {
+    started: Instant,
+    last_draw: Option<Instant>,
+    enabled: bool,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Progress {
+            started: Instant::now(),
+            last_draw: None,
+            enabled: std::io::stderr().is_terminal(),
+        }
+    }
+
+    fn update(&mut self, fraction: f64) {
+        let now = Instant::now();
+        let due = self
+            .last_draw
+            .is_none_or(|last| now - last >= Duration::from_millis(100));
+        if !self.enabled || !(due || fraction >= 1.0) {
+            return;
+        }
+        self.last_draw = Some(now);
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let remaining = if fraction > 0.0 {
+            format!(
+                "~{} left",
+                format_seconds(elapsed * (1.0 - fraction) / fraction)
+            )
+        } else {
+            "estimating".to_string()
+        };
+        const WIDTH: usize = 30;
+        let filled = ((fraction * WIDTH as f64) as usize).min(WIDTH);
+        eprint!(
+            "\r\x1b[2Ktracing [{}{}] {:5.1}%  {} elapsed, {}",
+            "#".repeat(filled),
+            "-".repeat(WIDTH - filled),
+            fraction * 100.0,
+            format_seconds(elapsed),
+            remaining
+        );
+    }
+
+    fn finish(&self) {
+        if self.enabled {
+            eprintln!(
+                "\r\x1b[2Ktraced in {}",
+                format_seconds(self.started.elapsed().as_secs_f64())
+            );
+        }
+    }
+}
+
+/// `75` -> `1m15s`, `9.3` -> `9.3s`.
+fn format_seconds(seconds: f64) -> String {
+    if seconds < 60.0 {
+        format!("{seconds:.1}s")
+    } else {
+        let total = seconds.round() as u64;
+        format!("{}m{:02}s", total / 60, total % 60)
+    }
+}
+
 fn main() -> Result<()> {
     pollster::block_on(run(Cli::parse()))
 }
 
-/// Image-wide totals aggregated from the per-pixel `PixelMetrics` read back from the GPU.
+/// Image-wide totals for one kind of ray (primary or bounced), summed over the per-pixel
+/// `PixelMetrics` read back from the GPU.
 #[derive(Debug, Default)]
-struct Metrics {
-    /// Total traversal steps (nodes visited) over all pixels.
-    traversal_steps: usize,
-    /// Highest per-pixel traversal step count.
-    max_traversal_steps_per_pixel: u32,
-    /// Total ray-primitive intersection checks over all pixels.
-    isect_checks: usize,
-    /// Highest per-pixel intersection check count.
-    max_isect_checks_per_pixel: u32,
-    /// Total ray traversals (trace_ray calls) over all pixels.
-    ray_traversals: usize,
+struct RayStats {
+    /// Rays traced.
+    rays: u64,
+    /// Acceleration structure nodes visited, over all these rays.
+    traversal_steps: u64,
+    /// Ray-primitive intersection tests, over all these rays.
+    isect_checks: u64,
 }
 
-impl Metrics {
-    fn from_pixels(pixels: &[PixelMetrics]) -> Self {
-        let mut totals = Metrics::default();
-        for p in pixels {
-            totals.traversal_steps += p.traversal_steps as usize;
-            totals.max_traversal_steps_per_pixel =
-                totals.max_traversal_steps_per_pixel.max(p.traversal_steps);
-            totals.isect_checks += p.isect_checks as usize;
-            totals.max_isect_checks_per_pixel =
-                totals.max_isect_checks_per_pixel.max(p.isect_checks);
-            totals.ray_traversals += p.ray_traversals as usize;
-        }
-        totals
+impl RayStats {
+    fn add(&mut self, rays: u32, traversal_steps: u32, isect_checks: u32) {
+        self.rays += rays as u64;
+        self.traversal_steps += traversal_steps as u64;
+        self.isect_checks += isect_checks as u64;
     }
 
-    /// Average intersection checks per ray traversal (ratio of the image-wide totals).
-    fn avg_isect_checks_per_traversal(&self) -> f64 {
-        if self.ray_traversals == 0 {
+    /// `total` averaged over the rays (0 if none were traced).
+    fn per_ray(&self, total: u64) -> f64 {
+        if self.rays == 0 {
             0.0
         } else {
-            self.isect_checks as f64 / self.ray_traversals as f64
+            total as f64 / self.rays as f64
         }
     }
+
+    fn report(&self, kind: &str) {
+        eprintln!(
+            "{kind} rays: {} traced; per ray: {:.1} traversal steps, {:.1} intersection tests",
+            self.rays,
+            self.per_ray(self.traversal_steps),
+            self.per_ray(self.isect_checks)
+        );
+    }
+}
+
+/// Primary (camera) and bounced ray statistics of a render.
+fn ray_stats(pixels: &[PixelMetrics]) -> (RayStats, RayStats) {
+    let (mut primary, mut bounced) = (RayStats::default(), RayStats::default());
+    for p in pixels {
+        primary.add(p.primary_rays, p.primary_traversal_steps, p.primary_isect_checks);
+        bounced.add(p.bounce_rays, p.bounce_traversal_steps, p.bounce_isect_checks);
+    }
+    (primary, bounced)
 }
 
 async fn run(options: Cli) -> Result<()> {
-    let width: u32 = 800;
-    let height: u32 = 600;
+    let width: u32 = 1600;
+    let height: u32 = 1200;
 
     // The same default scene as the live renderer (or a glb file), rendered at higher quality.
     let scene = match &options.scene {
@@ -101,16 +200,19 @@ async fn run(options: Cli) -> Result<()> {
             DefaultScene::new(width, height, original_bunny)
         }
     };
-    let scene_data = GpuSceneData::new(
+    let mut scene_data = GpuSceneData::new(
         &scene,
         width,
         height,
         RenderSettings {
             samples_per_pixel: options.samples,
-            max_bounces: 3,
+            max_bounces: options.bounces,
         },
         options.accel,
     );
+    if options.no_sky {
+        scene_data.uniform.ambient_color[3] = 0.0; // environment strength
+    }
     eprintln!(
         "acceleration structure: {} ({} primitives)",
         options.accel.label(),
@@ -130,7 +232,12 @@ async fn run(options: Cli) -> Result<()> {
     let (device, queue) = request_device(&adapter, "gpu-raytracer-device").await?;
 
     // Full-resolution environment map (the live renderer downsamples for speed).
-    let (env_width, env_height, env_rgb) = load_environment_rgb(ENV_MAP_PATH, None)?;
+    // With --no-sky the map is never sampled at full strength; skip loading the large EXR.
+    let (env_width, env_height, env_rgb) = if options.no_sky {
+        (1, 1, vec![0u8; 3])
+    } else {
+        load_environment_rgb(ENV_MAP_PATH, None)?
+    };
     let raytracer = Raytracer::new(
         &device,
         &queue,
@@ -148,10 +255,29 @@ async fn run(options: Cli) -> Result<()> {
     let metrics_readback = Readback::new(&device, "metrics-readback", raytracer.metrics_size());
     let max_readback = Readback::new(&device, "heatmap-max-readback", 4);
 
+    // Trace as many short GPU jobs (bands of rows x chunks of samples, one submission
+    // each) rather than one dispatch with every sample of every pixel: on a complex scene
+    // that dispatch outlasts the driver's timeout, and either way it starves the desktop.
+    let mut schedule = TraceSchedule::new();
+    let mut progress = Progress::new();
+    raytracer.trace_in_bands_with_progress(
+        &device,
+        &queue,
+        &mut scene_data.uniform,
+        RenderMode::PathTrace,
+        &mut schedule,
+        |fraction| progress.update(fraction),
+    );
+    progress.finish();
+    eprintln!(
+        "traced in {} GPU jobs, longest {:.1} ms",
+        schedule.jobs,
+        schedule.longest_job_seconds * 1e3
+    );
+
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("raytracer-encoder"),
     });
-    raytracer.encode_render(&mut encoder, RenderMode::PathTrace);
     match options.heatmap {
         Some(metric) => {
             raytracer.encode_heatmap(&queue, &mut encoder, metric, 0);
@@ -173,30 +299,20 @@ async fn run(options: Cli) -> Result<()> {
     }
 
     let per_pixel_metrics: Vec<PixelMetrics> = metrics_readback.read(&device)?;
-    let metrics = Metrics::from_pixels(&per_pixel_metrics);
-    let pixel_count = (width as f64) * (height as f64);
-    eprintln!(
-        "traversal steps: {} total, {} max per pixel ({:.1} avg)",
-        metrics.traversal_steps,
-        metrics.max_traversal_steps_per_pixel,
-        metrics.traversal_steps as f64 / pixel_count
-    );
-    eprintln!(
-        "intersection checks: {} total, {} max per pixel ({:.1} avg)",
-        metrics.isect_checks,
-        metrics.max_isect_checks_per_pixel,
-        metrics.isect_checks as f64 / pixel_count
-    );
-    eprintln!(
-        "ray traversals: {} total, {:.2} intersection checks per traversal on average",
-        metrics.ray_traversals,
-        metrics.avg_isect_checks_per_traversal()
-    );
+    let (primary, bounced) = ray_stats(&per_pixel_metrics);
+    primary.report("primary");
+    bounced.report("bounced");
 
-    // The image readback holds either the render or (with --heatmap) the heatmap image;
-    // both are linear colour that gets gamma-corrected here.
+    // The image readback holds either the render (linear HDR: exposed and sRGB-encoded
+    // here, clipping above 1) or, with --heatmap, the heatmap image (linear colours that are
+    // only sRGB-encoded).
     {
         let pixels: Vec<f32> = image_readback.read(&device)?;
+        let scale = match options.heatmap {
+            Some(_) => 1.0,
+            None => exposure_scale(options.exposure),
+        };
+        let encode = |linear: f32| (255.0 * linear_to_srgb(linear * scale) + 0.5) as u8;
 
         println!("P3");
         println!("{} {}", width, height);
@@ -209,13 +325,7 @@ async fn run(options: Cli) -> Result<()> {
                 let g_linear = pixels[idx + 1];
                 let b_linear = pixels[idx + 2];
 
-                let r = r_linear.clamp(0.0, 1.0).sqrt();
-                let g = g_linear.clamp(0.0, 1.0).sqrt();
-                let b = b_linear.clamp(0.0, 1.0).sqrt();
-
-                let ir = (255.0 * r) as u8;
-                let ig = (255.0 * g) as u8;
-                let ib = (255.0 * b) as u8;
+                let (ir, ig, ib) = (encode(r_linear), encode(g_linear), encode(b_linear));
 
                 println!("{} {} {}", ir, ig, ib);
             }

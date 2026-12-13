@@ -61,7 +61,7 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
             break;
         }
 
-        pixel_metrics.traversal_steps = pixel_metrics.traversal_steps + 1u;
+        ray_counters.traversal_steps = ray_counters.traversal_steps + 1u;
         let node = kd_node(node_index);
 
         if (!kd_is_leaf(node)) {

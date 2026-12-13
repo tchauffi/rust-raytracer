@@ -9,6 +9,9 @@ struct SceneUniform {
     ambient_color: vec4<f32>,
     render_config: vec4<u32>,
     accel_info: vec4<u32>,
+    // x: first row of this dispatch, y: row count (0 = every row), z: index of the first
+    // sample traced by this dispatch (> 0: blend into the samples already in `image`).
+    row_range: vec4<u32>,
 };
 
 // One primitive: a triangle or a sphere (must match `GpuPrimitive` in gpu_scene.rs).
@@ -34,6 +37,9 @@ struct Material {
     color: vec4<f32>,  // xyz: color, w: unused
     params: vec4<f32>, // x: roughness, y: metallic, z: material_type, w: texture layer (< 0 = none)
     emissive: vec4<f32>, // xyz: emitted radiance
+    // x: transmission (probability of the glass lobe), y: index of refraction,
+    // z: thin-walled (1) or solid (0). See `material_to_gpu` in gpu_scene.rs.
+    transmission: vec4<f32>,
 };
 
 struct HitInfo {
@@ -45,6 +51,9 @@ struct HitInfo {
     metallic: f32,
     material_type: f32,
     emission: vec3<f32>,
+    transmission: f32, // probability of the glass lobe
+    ior: f32,
+    thin_walled: bool,
 };
 
 const PI: f32 = 3.141592653589793;
@@ -80,9 +89,11 @@ var base_color_textures: texture_2d_array<f32>;
 @group(0) @binding(9)
 var base_color_sampler: sampler;
 
-// Per-invocation accumulator (private = not shared between invocations).
-// Zero-initialised by default.
+// Per-invocation accumulators (private = not shared between invocations).
+// Zero-initialised by default. `ray_counters` holds the ray being traced; `trace_ray`
+// folds it into the pixel totals.
 var<private> pixel_metrics: PixelMetrics;
+var<private> ray_counters: RayCounters;
 
 const LARGE_DISTANCE: f32 = 1e30;
 
@@ -152,33 +163,34 @@ fn cosine_sample_hemisphere(normal: vec3<f32>, seed: vec3<u32>) -> vec3<f32> {
     return normalize(tangent * x + bitangent * y + normal * z);
 }
 
-// Material type tags (must match material_to_gpu in gpu_scene.rs): 0 diffuse,
-// 1 metallic, 2 dielectric (glass).
-const MATERIAL_DIELECTRIC: f32 = 1.5; // threshold: material_type > this == glass
-const GLASS_IOR: f32 = 1.5;
-
 // Choose an outgoing direction for the surface interaction.
-// - Dielectric (glass): stochastically reflect or refract using the Fresnel
-//   (Schlick) reflectance, handling total internal reflection.
+// - Glass (the caller picked the glass lobe, with probability `transmission`):
+//   stochastically reflect or transmit using the Fresnel (Schlick) reflectance with
+//   index of refraction `ior`. Solid glass refracts and can totally internally
+//   reflect; thin-walled glass (a single sheet, e.g. a window pane) passes light
+//   straight through, as entry and exit refraction cancel.
 // - Otherwise: specular and diffuse lobes are selected stochastically with
 //   probability `metallic`; because each lobe's BRDF weight is cancelled by its
 //   selection probability, the caller updates throughput simply with *= albedo,
 //   keeping the path tracer energy conserving (no ad-hoc loss factors).
-fn scatter_direction(
+fn scatter_direction_indirect(
     incident_dir: vec3<f32>,
     normal: vec3<f32>,
     roughness: f32,
     metallic: f32,
-    material_type: f32,
+    glass: bool,
+    ior: f32,
+    thin_walled: bool,
     seed: vec3<u32>
 ) -> vec3<f32> {
-    if (material_type > MATERIAL_DIELECTRIC) {
+    if (glass) {
         let unit_in = normalize(incident_dir);
         // Outward normal points away from the surface; orient it against the
         // incoming ray and pick the index ratio for entering vs exiting glass.
+        // A thin wall is always entered from air.
         let front_face = dot(unit_in, normal) < 0.0;
         let oriented_n = select(-normal, normal, front_face);
-        let eta = select(GLASS_IOR, 1.0 / GLASS_IOR, front_face);
+        let eta = select(ior, 1.0 / ior, front_face || thin_walled);
 
         let cos_theta = min(dot(-unit_in, oriented_n), 1.0);
         let sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
@@ -189,8 +201,8 @@ fn scatter_direction(
         let reflectance = r0 + (1.0 - r0) * pow(1.0 - cos_theta, 5.0);
 
         let xi = random_float(seed + vec3<u32>(211u, 97u, 41u));
-        // Total internal reflection, or a Fresnel-weighted reflection event.
-        let reflecting = eta * sin_theta > 1.0 || reflectance > xi;
+        // Total internal reflection (solid glass only), or a Fresnel-weighted reflection.
+        let reflecting = (!thin_walled && eta * sin_theta > 1.0) || reflectance > xi;
 
         if (reflecting) {
             let reflected = reflect(unit_in, oriented_n);
@@ -205,7 +217,8 @@ fn scatter_direction(
             return reflected;
         }
 
-        let refracted = refract(unit_in, oriented_n, eta);
+        // Thin-walled: the two refractions cancel, so the ray keeps its direction.
+        let refracted = select(refract(unit_in, oriented_n, eta), unit_in, thin_walled);
         // Frosted glass: perturb the refraction, keeping it on the transmitted
         // side (the opposite hemisphere from the oriented normal).
         if (roughness > 0.01) {
@@ -255,8 +268,8 @@ fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
 }
 
 fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitInfo {
-    pixel_metrics.isect_checks = pixel_metrics.isect_checks + 1u;
-    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0));
+    ray_counters.isect_checks = ray_counters.isect_checks + 1u;
+    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0), 0.0, 1.5, false);
 
     let v0 = prim.p0;
     let edge1 = prim.p1 - v0;
@@ -303,14 +316,17 @@ fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> Hit
         info.metallic = mat.params.y;
         info.material_type = mat.params.z;
         info.emission = mat.emissive.xyz;
+        info.transmission = mat.transmission.x;
+        info.ior = mat.transmission.y;
+        info.thin_walled = mat.transmission.z > 0.5;
     }
 
     return info;
 }
 
 fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitInfo {
-    pixel_metrics.isect_checks = pixel_metrics.isect_checks + 1u;
-    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0));
+    ray_counters.isect_checks = ray_counters.isect_checks + 1u;
+    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0), 0.0, 1.5, false);
 
     let center = prim.p0;
     let radius = prim.p1.x;
@@ -342,6 +358,9 @@ fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitIn
         info.metallic = mat.params.y;
         info.material_type = mat.params.z;
         info.emission = mat.emissive.xyz;
+        info.transmission = mat.transmission.x;
+        info.ior = mat.transmission.y;
+        info.thin_walled = mat.transmission.z > 0.5;
     }
 
     return info;
@@ -356,13 +375,24 @@ fn intersect_primitive(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> Hi
 
 // A miss, for `accel_trace` to start from (see shaders/accel/common.wgsl).
 fn no_hit() -> HitInfo {
-    return HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0));
+    return HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0), 0.0, 1.5, false);
 }
 
-fn trace_ray(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
-    pixel_metrics.ray_traversals = pixel_metrics.ray_traversals + 1u;
+// `primary`: a camera ray (counted separately from bounced rays in the metrics).
+fn trace_ray(origin: vec3<f32>, dir: vec3<f32>, primary: bool) -> HitInfo {
+    ray_counters = RayCounters(0u, 0u);
     // The acceleration structure (shaders/accel/*.wgsl) covers every triangle and sphere.
-    return accel_trace(origin, dir);
+    let hit = accel_trace(origin, dir);
+    if (primary) {
+        pixel_metrics.primary_traversal_steps += ray_counters.traversal_steps;
+        pixel_metrics.primary_isect_checks += ray_counters.isect_checks;
+        pixel_metrics.primary_rays += 1u;
+    } else {
+        pixel_metrics.bounce_traversal_steps += ray_counters.traversal_steps;
+        pixel_metrics.bounce_isect_checks += ray_counters.isect_checks;
+        pixel_metrics.bounce_rays += 1u;
+    }
+    return hit;
 }
 
 // Clamp the luminance of an indirect contribution to suppress fireflies: rare
@@ -379,9 +409,19 @@ fn clamp_firefly(contribution: vec3<f32>) -> vec3<f32> {
     return contribution;
 }
 
+// End (exclusive) of the band of rows this dispatch traces.
+fn row_range_end() -> u32 {
+    if (scene.row_range.y == 0u) {
+        return scene.resolution.y;
+    }
+    return min(scene.resolution.y, scene.row_range.x + scene.row_range.y);
+}
+
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    if (global_id.x >= scene.resolution.x || global_id.y >= scene.resolution.y) {
+fn main(@builtin(global_invocation_id) dispatch_id: vec3<u32>) {
+    // A dispatch may cover only a band of rows (see `Raytracer::encode_render_rows`).
+    let global_id = vec3<u32>(dispatch_id.x, dispatch_id.y + scene.row_range.x, dispatch_id.z);
+    if (global_id.x >= scene.resolution.x || global_id.y >= row_range_end()) {
         return;
     }
 
@@ -391,13 +431,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let pixel_index = global_id.y * padded_width + global_id.x;
 
     let samples = max(scene.render_config.x, 1u);
+    let first_sample = scene.row_range.z;
     let max_bounces = max(scene.render_config.y, 1u);
     let frame_seed = scene.render_config.w; // Frame counter for temporal variation
     let origin = scene.camera_position.xyz;
     let pixel_coords = vec2<u32>(global_id.x, global_id.y);
     var color_accum = vec3<f32>(0.0);
 
-    for (var sample: u32 = 0u; sample < samples; sample = sample + 1u) {
+    // indirect samples
+    for (var i: u32 = 0u; i < samples; i = i + 1u) {
+        let sample = first_sample + i;
         let jitter = random2(pixel_coords, sample, frame_seed);
         let u = (f32(global_id.x) + jitter.x) / f32(width);
         let v = (f32(global_id.y) + jitter.y) / f32(height);
@@ -411,7 +454,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         var path_active = true;
 
         for (var bounce: u32 = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-            let hit = trace_ray(ray_origin, ray_dir);
+            let hit = trace_ray(ray_origin, ray_dir, bounce == 0u);
             if (!hit.hit) {
                 // Ray escaped to the environment: collect sky radiance. This is
                 // the only place sky light enters the path, so each surface is
@@ -446,13 +489,17 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 }
             }
 
+            // Pick the glass lobe with probability `transmission` (like the metal lobe is
+            // picked with probability `metallic`, the selection cancels the lobe weight).
+            let is_glass = random_float(bounce_seed + vec3<u32>(47u, 191u, 89u)) < hit.transmission;
+
             // Lighting from other sources is gathered by tracing the
             // scattered ray. With cosine-weighted diffuse sampling and stochastic
             // lobe selection, the throughput update is just *= albedo (the BRDF
             // weights and pdfs cancel), so the estimator stays energy conserving.
             throughput = throughput * hit.color;
 
-            ray_dir = scatter_direction(ray_dir, hit.normal, hit.roughness, hit.metallic, hit.material_type, bounce_seed);
+            ray_dir = scatter_direction_indirect(ray_dir, hit.normal, hit.roughness, hit.metallic, is_glass, hit.ior, hit.thin_walled, bounce_seed);
             // Offset along whichever side of the surface the new ray leaves on,
             // so transmitted (refracted) rays are pushed inside, not back out.
             let offset_normal = select(-hit.normal, hit.normal, dot(ray_dir, hit.normal) >= 0.0);
@@ -469,7 +516,21 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         color_accum = color_accum + radiance;
     }
 
-    let color = color_accum / f32(samples);
-    image[pixel_index] = vec4<f32>(color, 1.0);
-    metrics[pixel_index] = pixel_metrics;
+    if (first_sample == 0u) {
+        image[pixel_index] = vec4<f32>(color_accum / f32(samples), 1.0);
+        metrics[pixel_index] = pixel_metrics;
+    } else {
+        // Running mean over every sample traced so far for this frame; metrics are summed.
+        let previous = image[pixel_index].xyz * f32(first_sample);
+        image[pixel_index] = vec4<f32>((previous + color_accum) / f32(first_sample + samples), 1.0);
+        let before = metrics[pixel_index];
+        metrics[pixel_index] = PixelMetrics(
+            before.primary_traversal_steps + pixel_metrics.primary_traversal_steps,
+            before.primary_isect_checks + pixel_metrics.primary_isect_checks,
+            before.primary_rays + pixel_metrics.primary_rays,
+            before.bounce_traversal_steps + pixel_metrics.bounce_traversal_steps,
+            before.bounce_isect_checks + pixel_metrics.bounce_isect_checks,
+            before.bounce_rays + pixel_metrics.bounce_rays,
+        );
+    }
 }

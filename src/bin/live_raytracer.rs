@@ -19,9 +19,10 @@ use rust_raytracer::heatmap::HeatmapMetric;
 use rust_raytracer::material::Material;
 use rust_raytracer::mesh::Mesh;
 use rust_raytracer::raytracer_core::{
-    self, DefaultScene, GpuSceneData, Raytracer, RenderMode, RenderSettings,
+    self, DefaultScene, GpuSceneData, Raytracer, RenderMode, RenderSettings, TraceSchedule,
 };
 use rust_raytracer::sphere::Sphere;
+use rust_raytracer::tonemap::exposure_scale;
 use rust_raytracer::vec3::Vec3;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -53,6 +54,9 @@ struct UIState {
     // Render settings
     samples_per_pixel: u32,
     max_bounces: u32,
+
+    // Display: exposure in stops and the HDR -> display curve
+    exposure_ev: f32,
 
     // Show a heatmap of a per-pixel path tracing statistic instead of the image
     // (raytracing mode only)
@@ -117,6 +121,8 @@ struct State {
     // Display resources
     display_pipeline: wgpu::RenderPipeline,
     display_bind_group: wgpu::BindGroup,
+    // `DisplaySettings` for display.wgsl: exposure, sRGB encoding
+    display_uniform: wgpu::Buffer,
     display_bind_group_layout: wgpu::BindGroupLayout,
     output_texture: wgpu::Texture,
     sampler: wgpu::Sampler,
@@ -162,6 +168,9 @@ struct State {
     accumulation_texture: wgpu::Texture,
     accumulated_frames: u32,
     camera_moved: bool,
+
+    // Each frame is traced as many small GPU jobs, sized from measured cost (native only).
+    trace_schedule: TraceSchedule,
 
     // FPS tracking
     frame_count: u32,
@@ -429,7 +438,8 @@ impl State {
             present_mode: surface_caps.present_modes[0],
             alpha_mode: surface_caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            // Don't queue frames behind a slow trace: that only adds lag and GPU pressure.
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
@@ -656,6 +666,16 @@ impl State {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -672,6 +692,14 @@ impl State {
 
         let texture_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // Written every frame in `render` (see `display_settings`).
+        let display_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("display-uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let display_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("display-bind-group"),
             layout: &display_bind_group_layout,
@@ -683,6 +711,10 @@ impl State {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: display_uniform.as_entire_binding(),
                 },
             ],
         });
@@ -747,6 +779,7 @@ impl State {
             environment_strength: 1.0,
             samples_per_pixel: render_settings.samples_per_pixel,
             max_bounces: render_settings.max_bounces,
+            exposure_ev: 0.0,
             heatmap: None,
             accel,
             accel_build_info,
@@ -824,20 +857,31 @@ impl State {
             display_pipeline,
             display_bind_group,
             display_bind_group_layout,
+            display_uniform,
             output_texture,
             sampler,
             environment_path: active_environment.clone(),
             pending_environment_change: None,
             camera_position: camera.position,
-            // Start facing the scene: the default scene is along +Z; a glb scene is framed by
-            // its camera. (`look_direction` is the backward vector: forward = (sin yaw, _, cos yaw).)
+            // Start looking where the scene's camera looks (a glb file's own camera, or one
+            // framing the model). `look_direction` is the backward vector; see
+            // `backward_from_yaw_pitch` for the angles.
             camera_yaw: camera
                 .look_direction
                 .x
                 .atan2(camera.look_direction.z)
                 .to_degrees(),
-            camera_pitch: 0.0,
-            camera,
+            camera_pitch: (-camera.look_direction.normalize().y)
+                .clamp(-1.0, 1.0)
+                .asin()
+                .to_degrees()
+                .clamp(-89.0, 89.0),
+            // Mouse look is yaw/pitch about the world Y axis, so drop any roll of the
+            // scene's camera (a tilted `up` would turn into roll as soon as the yaw changes).
+            camera: Camera {
+                up: Vec3::new(0.0, 1.0, 0.0),
+                ..camera
+            },
             scene_uniform,
             move_keys: [false; 6],
             move_speed: 2.0,
@@ -848,6 +892,7 @@ impl State {
             accumulation_texture,
             accumulated_frames: 0,
             camera_moved: false,
+            trace_schedule: TraceSchedule::new(),
             frame_count: 0,
             fps_timer: Instant::now(),
             current_fps: 0.0,
@@ -943,6 +988,10 @@ impl State {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.display_uniform.as_entire_binding(),
+                    },
                 ],
             });
 
@@ -995,7 +1044,7 @@ impl State {
         let yaw_rad = self.camera_yaw.to_radians();
         let pitch_rad = self.camera_pitch.to_radians();
 
-        let forward = Vec3::new(yaw_rad.sin(), -pitch_rad.sin(), yaw_rad.cos()).normalize();
+        let forward = backward_from_yaw_pitch(yaw_rad, pitch_rad);
 
         // Update camera
         self.camera.position = self.camera_position;
@@ -1032,8 +1081,8 @@ impl State {
         // `look_direction` is the backward vector, so the camera looks along its negation.
         let yaw = self.camera_yaw.to_radians();
         let pitch = self.camera_pitch.to_radians();
-        let forward = -Vec3::new(yaw.sin(), -pitch.sin(), yaw.cos()).normalize();
-        let right_dir = self.camera.up.cross(&forward).normalize();
+        let forward = -backward_from_yaw_pitch(yaw, pitch);
+        let right_dir = forward.cross(&self.camera.up).normalize();
 
         let step = self.move_speed * delta_time.min(0.1);
         self.camera_position = self.camera_position
@@ -1049,7 +1098,8 @@ impl State {
 
     fn handle_mouse_motion(&mut self, delta_x: f64, delta_y: f64) {
         let sensitivity = 0.2;
-        self.camera_yaw -= delta_x * sensitivity; // Fixed: inverted
+        // Dragging moves the view like grabbing the scene, horizontally and vertically.
+        self.camera_yaw += delta_x * sensitivity;
         self.camera_pitch += delta_y * sensitivity; // Fixed: inverted
 
         // Clamp pitch to avoid gimbal lock
@@ -1379,6 +1429,10 @@ impl State {
                                     if ui.add(egui::Slider::new(&mut ui_state.max_bounces, 1..=5)).changed() {
                                         needs_update = true;
                                     }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Exposure (EV):");
+                                    ui.add(egui::Slider::new(&mut ui_state.exposure_ev, -8.0..=8.0));
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Heatmap:");
@@ -1800,6 +1854,31 @@ impl State {
         full_output
     }
 
+    /// Traces the whole image as short GPU jobs (see `Raytracer::trace_in_bands`), so a slow
+    /// scene neither stalls the desktop nor trips the driver's timeout.
+    fn trace_frame(&mut self, mode: RenderMode) {
+        self.raytracer.trace_in_bands(
+            &self.device,
+            &self.queue,
+            &mut self.scene_uniform,
+            mode,
+            &mut self.trace_schedule,
+        );
+    }
+
+    /// The `DisplaySettings` uniform of display.wgsl: (exposure scale, encode sRGB in the
+    /// shader, unused, unused). Heatmaps are shown without exposure. sRGB encoding is done in
+    /// the shader only when the surface format doesn't do it already (e.g. a WebGPU canvas).
+    fn display_settings(&self, showing_heatmap: bool) -> [f32; 4] {
+        let scale = if showing_heatmap {
+            1.0
+        } else {
+            exposure_scale(self.ui_state.exposure_ev)
+        };
+        let encode_srgb = if self.config.format.is_srgb() { 0.0 } else { 1.0 };
+        [scale, encode_srgb, 0.0, 0.0]
+    }
+
     fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
         if let Some(path) = self.pending_environment_change.take() {
             self.reload_environment_map(&path).unwrap_or_else(|err| {
@@ -1826,6 +1905,17 @@ impl State {
             ));
         }
 
+        // Update frame seed for temporal variation in random sampling
+        self.scene_uniform.render_config[3] = self.accumulated_frames;
+
+        // Trace the frame in bands (separate short submissions) before acquiring the
+        // swapchain image, so we don't hold it during the slow part.
+        self.trace_frame(if self.use_raytracing {
+            RenderMode::PathTrace
+        } else {
+            RenderMode::Normals
+        });
+
         let output = self.surface.get_current_texture()?;
         let view = output
             .texture
@@ -1836,21 +1926,6 @@ impl State {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("render-encoder"),
             });
-
-        // Update frame seed for temporal variation in random sampling
-        self.scene_uniform.render_config[3] = self.accumulated_frames;
-        self.raytracer
-            .write_uniform(&self.queue, &self.scene_uniform);
-
-        // Run compute shader (choose pipeline based on mode)
-        self.raytracer.encode_render(
-            &mut encoder,
-            if self.use_raytracing {
-                RenderMode::PathTrace
-            } else {
-                RenderMode::Normals
-            },
-        );
 
         // Temporal accumulation logic
         let bytes_per_pixel = 16u32; // 4 f32s per pixel
@@ -1963,6 +2038,11 @@ impl State {
             &screen_descriptor,
         );
 
+        // Display settings for this frame (after build_ui, so slider changes apply at once).
+        let display = self.display_settings(heatmap_metric.is_some());
+        self.queue
+            .write_buffer(&self.display_uniform, 0, bytemuck::cast_slice(&display));
+
         // Display on screen
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1998,6 +2078,13 @@ impl State {
 
         Ok(())
     }
+}
+
+/// The camera's `look_direction` (the backward vector) for yaw and pitch in radians. Yaw 0
+/// looks along -Z; positive yaw turns left (towards -X), positive pitch looks up. Spherical, so every pitch up to +-90 degrees
+/// is reachable and `asin(-y)` recovers it.
+fn backward_from_yaw_pitch(yaw: f64, pitch: f64) -> Vec3 {
+    Vec3::new(yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos())
 }
 
 // Platform-specific entry points

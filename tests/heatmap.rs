@@ -79,10 +79,18 @@ fn write_metrics(queue: &wgpu::Queue, buffer: &wgpu::Buffer, metrics: &[PixelMet
     queue.write_buffer(buffer, 0, bytemuck::cast_slice(metrics));
 }
 
-/// Linear colour stored by the pass is the colormap colour squared (the display applies sqrt).
+/// Linear colour stored by the pass is the sRGB-decoded colormap colour (the display and
+/// the PPM writer sRGB-encode it).
 fn assert_color(actual: [f32; 4], expected_srgb: [f32; 3], what: &str) {
+    let decode = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
     for c in 0..3 {
-        let expected = expected_srgb[c] * expected_srgb[c];
+        let expected = decode(expected_srgb[c]);
         assert!(
             (actual[c] - expected).abs() < 2e-3,
             "{what}: channel {c} was {}, expected {expected}",
@@ -101,14 +109,17 @@ fn heatmap_scale_colors_and_running_mean() {
     assert_eq!(padded_width(WIDTH), WIDTH);
     let count = (WIDTH * HEIGHT) as usize;
 
-    // Pixel i: traversal_steps = i, isect_checks = 2i, ray_traversals = 2 (pixel 1: 0, to
-    // check that the per-ray ratio does not divide by zero).
+    // Pixel i: one primary ray with i traversal steps (so i per primary ray); bounced rays
+    // with 2i intersection tests over 2 rays, i per bounced ray (pixel 1: no bounced rays, to
+    // check that the per-ray average does not divide by zero).
     let frame = |scale: u32| -> Vec<PixelMetrics> {
         (0..count as u32)
             .map(|i| PixelMetrics {
-                traversal_steps: i * scale,
-                isect_checks: 2 * i * scale,
-                ray_traversals: if i == 1 { 0 } else { 2 },
+                primary_traversal_steps: i * scale,
+                primary_rays: 1,
+                bounce_isect_checks: 2 * i * scale,
+                bounce_rays: if i == 1 { 0 } else { 2 },
+                ..PixelMetrics::default()
             })
             .collect()
     };
@@ -123,7 +134,7 @@ fn heatmap_scale_colors_and_running_mean() {
 
     // Frame 0: scaled by the maximum (63), darkest pixel at the dark end, brightest at the light end.
     write_metrics(&queue, &metrics_buffer, &frame(1));
-    run(&device, &queue, &heatmap, HeatmapMetric::TraversalSteps, 0);
+    run(&device, &queue, &heatmap, HeatmapMetric::PrimaryTraversalSteps, 0);
     assert_eq!(max(&device, &queue, &heatmap), 63.0);
     let image = pixels(&device, &queue, &heatmap);
     assert_color(image[0], [0.001, 0.000, 0.014], "min of the colormap");
@@ -136,7 +147,7 @@ fn heatmap_scale_colors_and_running_mean() {
     // Frame 1 with doubled values: the running mean is 1.5x the first frame, so the maximum
     // is 94.5 and the brightest pixel is still at the light end.
     write_metrics(&queue, &metrics_buffer, &frame(2));
-    run(&device, &queue, &heatmap, HeatmapMetric::TraversalSteps, 1);
+    run(&device, &queue, &heatmap, HeatmapMetric::PrimaryTraversalSteps, 1);
     assert_eq!(max(&device, &queue, &heatmap), 94.5);
     let image = pixels(&device, &queue, &heatmap);
     assert_color(
@@ -145,19 +156,20 @@ fn heatmap_scale_colors_and_running_mean() {
         "max after averaging",
     );
 
-    // A different metric with frames = 0 starts over: isect_checks / ray_traversals is i for
-    // every pixel with 2 traversals (2i / 2), so the maximum is 63; pixel 1 has none and is 0.
+    // A different metric with frames = 0 starts over: intersection tests per bounced ray is i
+    // for every pixel with 2 bounced rays (2i / 2), so the maximum is 63; pixel 1 has none
+    // and is 0.
     write_metrics(&queue, &metrics_buffer, &frame(1));
     run(
         &device,
         &queue,
         &heatmap,
-        HeatmapMetric::IsectPerTraversal,
+        HeatmapMetric::BounceIsectChecks,
         0,
     );
     assert_eq!(max(&device, &queue, &heatmap), 63.0);
     let image = pixels(&device, &queue, &heatmap);
-    assert_color(image[1], [0.001, 0.000, 0.014], "zero ray traversals");
+    assert_color(image[1], [0.001, 0.000, 0.014], "no bounced rays");
     assert_color(image[count - 1], [0.988, 1.000, 0.645], "max per-ray ratio");
 
     // Colours in between are strictly brighter than the dark end.

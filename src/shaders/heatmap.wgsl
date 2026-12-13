@@ -31,27 +31,32 @@ var<storage, read_write> max_value: array<atomic<u32>>;
 var<storage, read_write> heat_image: array<vec4<f32>>;
 
 // Metric ids: must match the discriminants of `HeatmapMetric` in src/heatmap.rs.
-const METRIC_TRAVERSAL_STEPS: u32 = 0u;
-const METRIC_ISECT_CHECKS: u32 = 1u;
-const METRIC_RAY_TRAVERSALS: u32 = 2u;
-const METRIC_ISECT_PER_TRAVERSAL: u32 = 3u;
+const METRIC_PRIMARY_TRAVERSAL_STEPS: u32 = 0u;
+const METRIC_PRIMARY_ISECT_CHECKS: u32 = 1u;
+const METRIC_BOUNCE_TRAVERSAL_STEPS: u32 = 2u;
+const METRIC_BOUNCE_ISECT_CHECKS: u32 = 3u;
+
+// `count` per ray; 0 for a pixel that traced no rays of this kind.
+fn per_ray(count: u32, rays: u32) -> f32 {
+    if (rays == 0u) {
+        return 0.0;
+    }
+    return f32(count) / f32(rays);
+}
 
 fn metric_value(m: PixelMetrics, metric: u32) -> f32 {
     switch metric {
-        case METRIC_TRAVERSAL_STEPS: {
-            return f32(m.traversal_steps);
+        case METRIC_PRIMARY_TRAVERSAL_STEPS: {
+            return per_ray(m.primary_traversal_steps, m.primary_rays);
         }
-        case METRIC_ISECT_CHECKS: {
-            return f32(m.isect_checks);
+        case METRIC_PRIMARY_ISECT_CHECKS: {
+            return per_ray(m.primary_isect_checks, m.primary_rays);
         }
-        case METRIC_RAY_TRAVERSALS: {
-            return f32(m.ray_traversals);
+        case METRIC_BOUNCE_TRAVERSAL_STEPS: {
+            return per_ray(m.bounce_traversal_steps, m.bounce_rays);
         }
-        case METRIC_ISECT_PER_TRAVERSAL: {
-            if (m.ray_traversals == 0u) {
-                return 0.0;
-            }
-            return f32(m.isect_checks) / f32(m.ray_traversals);
+        case METRIC_BOUNCE_ISECT_CHECKS: {
+            return per_ray(m.bounce_isect_checks, m.bounce_rays);
         }
         default: {
             return 0.0;
@@ -74,6 +79,13 @@ fn heat_color(t_in: f32) -> vec3<f32> {
     let lo = min(u32(floor(scaled)), 5u);
     let f = scaled - f32(lo);
     return mix(stops[lo], stops[lo + 1u], f);
+}
+
+// Inverse of the sRGB transfer function.
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
 }
 
 @compute @workgroup_size(8, 8)
@@ -108,6 +120,7 @@ fn colorize(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let color = heat_color(t);
     // Stored linear, like the raytracer's output: the display pass and the PPM writer
-    // both apply gamma (sqrt), so square here to show the colormap's exact colours.
-    heat_image[index] = vec4<f32>(color * color, 1.0);
+    // both sRGB-encode (without exposure or tonemapping for heatmaps), so decode here to
+    // show the colormap's exact colours.
+    heat_image[index] = vec4<f32>(srgb_to_linear(color), 1.0);
 }

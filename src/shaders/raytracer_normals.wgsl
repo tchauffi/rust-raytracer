@@ -9,6 +9,7 @@ struct SceneUniform {
     ambient_color: vec4<f32>,
     render_config: vec4<u32>,
     accel_info: vec4<u32>,
+    row_range: vec4<u32>, // x: first row, y: row count (0 = every row), z: first sample (unused here)
 };
 
 // One primitive: a triangle or a sphere (must match `GpuPrimitive` in gpu_scene.rs).
@@ -34,6 +35,7 @@ struct Material {
     color: vec4<f32>,  // xyz: color, w: unused
     params: vec4<f32>, // x: roughness, y: metallic, z: material_type, w: unused
     emissive: vec4<f32>, // xyz: emitted radiance
+    transmission: vec4<f32>, // x: transmission, y: ior, z: thin-walled (see raytracer.wgsl)
 };
 
 struct HitInfo {
@@ -57,7 +59,7 @@ var<storage, read_write> image: array<vec4<f32>>;
 
 // The acceleration structure code counts its work here; this shader has no metrics
 // binding, so the counts are simply discarded.
-var<private> pixel_metrics: PixelMetrics;
+var<private> ray_counters: RayCounters;
 
 const LARGE_DISTANCE: f32 = 1e30;
 
@@ -152,9 +154,19 @@ fn trace_ray(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     return accel_trace(origin, dir);
 }
 
+// End (exclusive) of the band of rows this dispatch traces.
+fn row_range_end() -> u32 {
+    if (scene.row_range.y == 0u) {
+        return scene.resolution.y;
+    }
+    return min(scene.resolution.y, scene.row_range.x + scene.row_range.y);
+}
+
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    if (global_id.x >= scene.resolution.x || global_id.y >= scene.resolution.y) {
+fn main(@builtin(global_invocation_id) dispatch_id: vec3<u32>) {
+    // A dispatch may cover only a band of rows (see `Raytracer::encode_render_rows`).
+    let global_id = vec3<u32>(dispatch_id.x, dispatch_id.y + scene.row_range.x, dispatch_id.z);
+    if (global_id.x >= scene.resolution.x || global_id.y >= row_range_end()) {
         return;
     }
 

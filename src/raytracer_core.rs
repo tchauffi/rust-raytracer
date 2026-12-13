@@ -16,7 +16,7 @@ use crate::gpu_scene::{
 };
 use crate::heatmap::{HeatmapMetric, HeatmapPass};
 use crate::material::Material;
-use crate::mesh::Mesh;
+use crate::mesh::{GltfScene, Mesh};
 use crate::sphere::Sphere;
 use crate::texture::Texture;
 use crate::vec3::Vec3;
@@ -111,13 +111,19 @@ impl DefaultScene {
 }
 
 impl DefaultScene {
-    /// A scene made only of the meshes in a `.glb` file (no bunny, no spheres), with the
-    /// camera placed on the +Z side looking at it, as glTF models usually face +Z.
+    /// A scene made only of the meshes in a `.glb`/`.gltf` file (no bunny, no spheres).
+    /// The camera is the file's own camera if it has one (see [`GltfScene::camera`]);
+    /// otherwise it is placed on the +Z side looking at the model, as glTF models usually
+    /// face +Z.
     ///
     /// The model is recentered on the origin and scaled to a fixed size, so the
-    /// renderer's fixed epsilons work regardless of the units the file uses.
+    /// renderer's fixed epsilons work regardless of the units the file uses. The file's
+    /// camera is moved and scaled along with it.
     pub fn from_glb(width: u32, height: u32, path: &str) -> Result<Self> {
-        let mut meshes = Mesh::from_glb_file(path)
+        let GltfScene {
+            mut meshes,
+            camera: file_camera,
+        } = Mesh::scene_from_gltf_file(path)
             .map_err(|err| anyhow!("failed to load glb '{path}': {err}"))?;
 
         let (mut min, mut max) = (
@@ -140,18 +146,34 @@ impl DefaultScene {
             mesh.transform(scale, center * -scale);
         }
 
-        // Back up far enough that the bounding sphere fits the vertical field of view.
-        let fov = 60.0_f64;
-        let distance = FIT_RADIUS / (fov.to_radians() / 2.0).sin() * 1.05;
+        const DEFAULT_FOV: f64 = 60.0;
         // `look_direction` is the backward vector (rays go along its negation).
-        let camera = Camera::new(
-            Vec3::new(0.0, 0.0, distance),
-            Vec3::new(0.0, 0.0, 1.0),
-            Vec3::new(0.0, 1.0, 0.0),
-            fov,
-            width as f64,
-            height as f64,
-        );
+        let camera = match file_camera {
+            Some(file_camera) => {
+                let position = file_camera.position * scale + center * -scale;
+                eprintln!("using the scene's camera at {}", file_camera.position);
+                Camera::new(
+                    position,
+                    -file_camera.forward,
+                    file_camera.up,
+                    file_camera.yfov_degrees.unwrap_or(DEFAULT_FOV),
+                    width as f64,
+                    height as f64,
+                )
+            }
+            None => {
+                // Back up far enough that the bounding sphere fits the vertical field of view.
+                let distance = FIT_RADIUS / (DEFAULT_FOV.to_radians() / 2.0).sin() * 1.05;
+                Camera::new(
+                    Vec3::new(0.0, 0.0, distance),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    DEFAULT_FOV,
+                    width as f64,
+                    height as f64,
+                )
+            }
+        };
 
         Ok(DefaultScene {
             camera,
@@ -209,7 +231,10 @@ impl GpuSceneData {
                 0,
             ],
             accel_info: geometry.accel.info,
+            row_range: [0; 4],
         };
+        let mut uniform = uniform;
+        uniform.set_geometry(&geometry);
 
         GpuSceneData { uniform, geometry }
     }
@@ -875,8 +900,114 @@ impl Raytracer {
         self.rebuild_bind_group(device);
     }
 
-    /// Records the render dispatch for the whole image.
+    /// Traces the whole image into the output buffers as a series of GPU jobs, each its own
+    /// submission: a band of rows times a chunk of the samples per pixel, blended into the
+    /// image on the GPU. `schedule` sizes the jobs to take about [`TRACE_JOB_TARGET_SECONDS`]
+    /// while keeping them wide enough to fill the GPU. One big dispatch would hold the GPU
+    /// for its whole duration: the desktop compositor stalls, and on a slow enough scene the
+    /// driver's timeout kills the device.
+    ///
+    /// On native, one job is kept queued behind the running one (the next is submitted
+    /// before waiting for the previous), so the GPU never idles between jobs while at most
+    /// two short jobs are ever queued ahead of other programs' work.
+    ///
+    /// The result equals a single dispatch: samples keep their global index, so they draw
+    /// the same random numbers. Writes `uniform` per job and restores its sample count and
+    /// `row_range` (whole image) at the end. On the web `poll` is a no-op and the browser
+    /// schedules GPU work itself, so the jobs keep their initial size.
+    pub fn trace_in_bands(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uniform: &mut SceneUniform,
+        mode: RenderMode,
+        schedule: &mut TraceSchedule,
+    ) {
+        self.trace_in_bands_with_progress(device, queue, uniform, mode, schedule, |_| {});
+    }
+
+    /// [`Self::trace_in_bands`], calling `on_progress` whenever a job completes with the
+    /// fraction of the work done so far (0 to 1; rows x samples traced over the total). On
+    /// the web, where completion can't be awaited, it is called on submission.
+    pub fn trace_in_bands_with_progress(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uniform: &mut SceneUniform,
+        mode: RenderMode,
+        schedule: &mut TraceSchedule,
+        mut on_progress: impl FnMut(f64),
+    ) {
+        let (width, height) = (self.width.max(1), self.height.max(1));
+        let total_samples = match mode {
+            RenderMode::PathTrace => uniform.render_config[0].max(1),
+            RenderMode::Normals => 1, // deterministic: one pass is the whole image
+        };
+        let total_work = height as f64 * total_samples as f64;
+        let mut work_done = 0.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut timer = JobTimer::default();
+
+        let mut first_sample = 0;
+        while first_sample < total_samples {
+            let samples = schedule.samples_per_job(height, total_samples - first_sample);
+            let mut row = 0;
+            while row < height {
+                let rows = schedule.rows_per_job(samples, width, height).min(height - row);
+                uniform.render_config[0] = samples;
+                uniform.row_range = [row, rows, first_sample, 0];
+                self.write_uniform(queue, uniform);
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("trace-job-encoder"),
+                });
+                self.encode_render_rows(&mut encoder, mode, rows);
+                let index = queue.submit(Some(encoder.finish()));
+
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(previous) = timer.submitted(index, rows, samples) {
+                    work_done += timer.wait(device, previous, schedule);
+                    on_progress(work_done / total_work);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = index;
+                    work_done += rows as f64 * samples as f64;
+                    on_progress(work_done / total_work);
+                }
+                row += rows;
+            }
+            first_sample += samples;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(last) = timer.pending.take() {
+            work_done += timer.wait(device, last, schedule);
+            on_progress(work_done / total_work);
+        }
+
+        uniform.render_config[0] = match mode {
+            RenderMode::PathTrace => total_samples,
+            RenderMode::Normals => uniform.render_config[0],
+        };
+        uniform.row_range = [0; 4];
+        self.write_uniform(queue, uniform);
+    }
+
+    /// Records the render dispatch for the whole image. The uniform's `row_range` must be
+    /// `[0, 0, ..]` (every row).
     pub fn encode_render(&self, encoder: &mut wgpu::CommandEncoder, mode: RenderMode) {
+        self.encode_render_rows(encoder, mode, self.height);
+    }
+
+    /// Records a render dispatch for `rows` image rows, starting at the row in the uniform's
+    /// `row_range.x` (with `row_range.y == rows`, or 0 for the whole image). Splitting a
+    /// frame into bands submitted one by one keeps each GPU job short: one long dispatch
+    /// stalls the desktop and can trip the driver's timeout (device lost).
+    pub fn encode_render_rows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        mode: RenderMode,
+        rows: u32,
+    ) {
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("raytracer-pass"),
             timestamp_writes: None,
@@ -886,7 +1017,7 @@ impl Raytracer {
             RenderMode::Normals => &self.normals_pipeline,
         });
         cpass.set_bind_group(0, &self.bind_group, &[]);
-        cpass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        cpass.dispatch_workgroups(self.width.div_ceil(8), rows.min(self.height).div_ceil(8), 1);
     }
 
     /// Records the heatmap passes (after [`Self::encode_render`] of the same encoder). `frames`
@@ -933,6 +1064,124 @@ impl Raytracer {
     /// Row stride of the image and metrics, in pixels.
     pub fn padded_width(&self) -> u32 {
         self.output.padded_width
+    }
+}
+
+/// Target GPU time of one job in [`Raytracer::trace_in_bands`]. Other programs (the
+/// desktop compositor) only get the GPU between jobs, so this bounds how long they wait.
+pub const TRACE_JOB_TARGET_SECONDS: f64 = 0.008;
+
+/// Smallest job, in pixels: smaller dispatches leave most of the GPU idle (on the bathroom
+/// scene, 8-row bands of an 800-wide image ran 5.6x slower than whole-image passes; about
+/// 100k pixels per job came within 20%). Jobs this size may exceed the time target on very
+/// heavy scenes; that is the price of not wasting most of the GPU.
+pub const TRACE_JOB_MIN_PIXELS: u32 = 128 * 800;
+
+/// Sizes the jobs of [`Raytracer::trace_in_bands`] from the measured GPU cost of one image
+/// row at one sample per pixel. Jobs are made as wide as possible (whole image height,
+/// fewer samples) because wide jobs use the GPU efficiently and narrow ones don't; bands
+/// shorter than the image only appear when one sample over the whole image is too slow.
+/// Keep one per renderer so the estimate carries over between frames.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraceSchedule {
+    /// Seconds per (row x sample); `None` until the first job has been timed.
+    seconds_per_row_sample: Option<f64>,
+    /// Jobs timed so far, and the longest one in seconds (for reporting).
+    pub jobs: u32,
+    pub longest_job_seconds: f64,
+}
+
+impl TraceSchedule {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fewest rows a job may have at this image width (see [`TRACE_JOB_MIN_PIXELS`]): a
+    /// multiple of the 8-row workgroup, at most the image height.
+    fn min_rows(width: u32, height: u32) -> u32 {
+        TRACE_JOB_MIN_PIXELS
+            .div_ceil(width.max(1))
+            .next_multiple_of(8)
+            .min(height.max(1))
+    }
+
+    /// Samples per pixel for the next pass over the image: as many as fit the target with
+    /// the whole image height in one job, at least 1. One sample before anything is timed.
+    pub fn samples_per_job(&self, height: u32, remaining: u32) -> u32 {
+        let Some(cost) = self.seconds_per_row_sample else {
+            return 1;
+        };
+        let fit = TRACE_JOB_TARGET_SECONDS / (cost * height.max(1) as f64);
+        (fit as u32).clamp(1, remaining.max(1))
+    }
+
+    /// Rows per job at `samples` samples per pixel: as many as fit the target, a multiple
+    /// of 8, no fewer than [`Self::min_rows`]. The minimum before anything is timed.
+    pub fn rows_per_job(&self, samples: u32, width: u32, height: u32) -> u32 {
+        let min = Self::min_rows(width, height);
+        let Some(cost) = self.seconds_per_row_sample else {
+            return min;
+        };
+        let fit = (TRACE_JOB_TARGET_SECONDS / (cost * samples.max(1) as f64)) as u32;
+        (fit / 8 * 8).max(min)
+    }
+
+    /// Folds in a job of `rows` x `samples` that took `seconds` of GPU time. Rows differ in
+    /// cost (sky vs. geometry), so this is a running average that settles within a few jobs.
+    pub fn record(&mut self, rows: u32, samples: u32, seconds: f64) {
+        self.jobs += 1;
+        self.longest_job_seconds = self.longest_job_seconds.max(seconds);
+        let measured = seconds.max(1e-7) / (rows.max(1) as f64 * samples.max(1) as f64);
+        self.seconds_per_row_sample = Some(match self.seconds_per_row_sample {
+            None => measured,
+            Some(old) => 0.5 * old + 0.5 * measured,
+        });
+    }
+}
+
+/// A submitted trace job that hasn't been waited for yet.
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingJob {
+    index: wgpu::SubmissionIndex,
+    rows: u32,
+    samples: u32,
+    submitted: std::time::Instant,
+}
+
+/// Keeps one trace job queued behind the running one and times each job's GPU execution.
+/// With the queue kept full, a job runs from the moment the previous one completed (or
+/// from its submission, if the GPU was idle) until its own completion.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct JobTimer {
+    pending: Option<PendingJob>,
+    last_completion: Option<std::time::Instant>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl JobTimer {
+    /// Registers a new submission; returns the previously submitted job, which the caller
+    /// must now [`Self::wait`] for.
+    fn submitted(&mut self, index: wgpu::SubmissionIndex, rows: u32, samples: u32) -> Option<PendingJob> {
+        self.pending.replace(PendingJob {
+            index,
+            rows,
+            samples,
+            submitted: std::time::Instant::now(),
+        })
+    }
+
+    /// Blocks until `job` has completed and records its GPU time in `schedule`. Returns the
+    /// job's work: rows x samples.
+    fn wait(&mut self, device: &wgpu::Device, job: PendingJob, schedule: &mut TraceSchedule) -> f64 {
+        device.poll(wgpu::Maintain::WaitForSubmissionIndex(job.index));
+        let completed = std::time::Instant::now();
+        let started = self
+            .last_completion
+            .map_or(job.submitted, |previous| previous.max(job.submitted));
+        self.last_completion = Some(completed);
+        schedule.record(job.rows, job.samples, (completed - started).as_secs_f64());
+        job.rows as f64 * job.samples as f64
     }
 }
 

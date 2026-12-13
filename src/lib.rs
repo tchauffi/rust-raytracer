@@ -16,3 +16,5 @@ pub mod gpu_scene;
 pub mod raytracer_core;
 // Heatmap of the per-pixel path tracing metrics, shared by both renderers
 pub mod heatmap;
+// Exposure and sRGB encoding of the HDR output
+pub mod tonemap;

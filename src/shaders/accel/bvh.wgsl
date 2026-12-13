@@ -18,6 +18,18 @@ var<storage, read> bvh_nodes: array<BvhNode>;
 
 const BVH_STACK_SIZE: u32 = 64u;
 
+// Slab test. Returns the entry distance, or LARGE_DISTANCE if the ray misses the box.
+fn aabb_entry_distance(origin: vec3<f32>, inv_dir: vec3<f32>, bounds_min: vec3<f32>, bounds_max: vec3<f32>) -> f32 {
+    let t1 = (bounds_min - origin) * inv_dir;
+    let t2 = (bounds_max - origin) * inv_dir;
+    let tmin = max(max(min(t1.x, t2.x), min(t1.y, t2.y)), min(t1.z, t2.z));
+    let tmax = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), max(t1.z, t2.z));
+    if (tmax >= max(tmin, 0.0)) {
+        return tmin;
+    }
+    return LARGE_DISTANCE;
+}
+
 fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     var closest_hit = no_hit();
     let primitive_count = scene.resolution.z;
@@ -52,7 +64,7 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
         if (node_index >= node_count) {
             continue;
         }
-        pixel_metrics.traversal_steps = pixel_metrics.traversal_steps + 1u;
+        ray_counters.traversal_steps = ray_counters.traversal_steps + 1u;
         let node = bvh_nodes[node_index];
         let entry = aabb_entry_distance(origin, inv_dir, node.bounds_min.xyz, node.bounds_max.xyz);
         if (entry >= closest_hit.dist) {
