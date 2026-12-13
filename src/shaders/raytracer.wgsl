@@ -40,6 +40,7 @@ struct Material {
     // x: transmission (probability of the glass lobe), y: index of refraction,
     // z: thin-walled (1) or solid (0). See `material_to_gpu` in gpu_scene.rs.
     transmission: vec4<f32>,
+    clearcoat: vec4<f32>,
 };
 
 struct HitInfo {
@@ -54,6 +55,8 @@ struct HitInfo {
     transmission: f32, // probability of the glass lobe
     ior: f32,
     thin_walled: bool,
+    clearcoat: f32,
+    clearcoat_roughness: f32,
 };
 
 const PI: f32 = 3.141592653589793;
@@ -163,6 +166,18 @@ fn cosine_sample_hemisphere(normal: vec3<f32>, seed: vec3<u32>) -> vec3<f32> {
     return normalize(tangent * x + bitangent * y + normal * z);
 }
 
+// Reflectance at normal incidence for an interface with index ratio `eta`.
+fn f0_from_ior(eta: f32) -> f32 {
+    let r = (1.0 - eta) / (1.0 + eta);
+    return r * r;
+}
+
+// Schlick approximation of the Fresnel reflectance.
+fn fresnel_schlick(f0: f32, cos_theta: f32) -> f32 {
+    let c = clamp(cos_theta, 0.0, 1.0);
+    return f0 + (1.0 - f0) * pow(1.0 - c, 5.0);
+}
+
 // Choose an outgoing direction for the surface interaction.
 // - Glass (the caller picked the glass lobe, with probability `transmission`):
 //   stochastically reflect or transmit using the Fresnel (Schlick) reflectance with
@@ -181,8 +196,23 @@ fn scatter_direction_indirect(
     glass: bool,
     ior: f32,
     thin_walled: bool,
+    clearcoat: bool,
+    clearcoat_roughness: f32,
     seed: vec3<u32>
 ) -> vec3<f32> {
+    if (clearcoat) {
+        let reflected = reflect(incident_dir, normal);
+        var dir = reflected;
+        if (roughness > 0.01) {
+            let perturb = random_unit_vector(seed + vec3<u32>(7u, 11u, 13u)) * clearcoat_roughness;
+            dir = normalize(reflected + perturb);
+        }
+        // Keep glossy reflections in the upper hemisphere.
+        if (dot(dir, normal) < 0.0) {
+            dir = reflected;
+        }
+        return dir;
+    }
     if (glass) {
         let unit_in = normalize(incident_dir);
         // Outward normal points away from the surface; orient it against the
@@ -195,10 +225,7 @@ fn scatter_direction_indirect(
         let cos_theta = min(dot(-unit_in, oriented_n), 1.0);
         let sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
 
-        // Schlick approximation of the Fresnel reflectance.
-        let r0_root = (1.0 - eta) / (1.0 + eta);
-        let r0 = r0_root * r0_root;
-        let reflectance = r0 + (1.0 - r0) * pow(1.0 - cos_theta, 5.0);
+        let reflectance = fresnel_schlick(f0_from_ior(eta), cos_theta);
 
         let xi = random_float(seed + vec3<u32>(211u, 97u, 41u));
         // Total internal reflection (solid glass only), or a Fresnel-weighted reflection.
@@ -269,7 +296,7 @@ fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
 
 fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitInfo {
     ray_counters.isect_checks = ray_counters.isect_checks + 1u;
-    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0), 0.0, 1.5, false);
+    var info = no_hit();
 
     let v0 = prim.p0;
     let edge1 = prim.p1 - v0;
@@ -319,6 +346,8 @@ fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> Hit
         info.transmission = mat.transmission.x;
         info.ior = mat.transmission.y;
         info.thin_walled = mat.transmission.z > 0.5;
+        info.clearcoat = mat.clearcoat.x;
+        info.clearcoat_roughness = mat.clearcoat.y;
     }
 
     return info;
@@ -326,7 +355,7 @@ fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> Hit
 
 fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitInfo {
     ray_counters.isect_checks = ray_counters.isect_checks + 1u;
-    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0), 0.0, 1.5, false);
+    var info = no_hit();
 
     let center = prim.p0;
     let radius = prim.p1.x;
@@ -361,6 +390,8 @@ fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitIn
         info.transmission = mat.transmission.x;
         info.ior = mat.transmission.y;
         info.thin_walled = mat.transmission.z > 0.5;
+        info.clearcoat = mat.clearcoat.x;
+        info.clearcoat_roughness = mat.clearcoat.y;
     }
 
     return info;
@@ -375,7 +406,7 @@ fn intersect_primitive(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> Hi
 
 // A miss, for `accel_trace` to start from (see shaders/accel/common.wgsl).
 fn no_hit() -> HitInfo {
-    return HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0), 0.0, 1.5, false);
+    return HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0), 0.0, 1.5, false, 0.0, 0.0);
 }
 
 // `primary`: a camera ray (counted separately from bounced rays in the metrics).
@@ -489,6 +520,15 @@ fn main(@builtin(global_invocation_id) dispatch_id: vec3<u32>) {
                 }
             }
 
+            let unit_in = normalize(ray_dir);
+            let cos_theta = dot(-unit_in, hit.normal);
+
+            // Pick the clearcoat lobe with probability `clearcoat` * fresnel coefficient.
+            // we should only do clearcoat for reflected rays (not refracted ones), hence the front_face check.
+            let front_face = cos_theta > 0.0;
+            let p_coat = select(0.0, hit.clearcoat * fresnel_schlick(0.04, cos_theta), front_face);
+            let is_coat = random_float(bounce_seed + vec3<u32>(218u, 27u, 116u)) < p_coat;
+
             // Pick the glass lobe with probability `transmission` (like the metal lobe is
             // picked with probability `metallic`, the selection cancels the lobe weight).
             let is_glass = random_float(bounce_seed + vec3<u32>(47u, 191u, 89u)) < hit.transmission;
@@ -497,9 +537,12 @@ fn main(@builtin(global_invocation_id) dispatch_id: vec3<u32>) {
             // scattered ray. With cosine-weighted diffuse sampling and stochastic
             // lobe selection, the throughput update is just *= albedo (the BRDF
             // weights and pdfs cancel), so the estimator stays energy conserving.
-            throughput = throughput * hit.color;
+            // Albedo multiplication should not happen for clearcoat bounces though.
+            if (!is_coat) {
+                throughput = throughput * hit.color;
+            }
 
-            ray_dir = scatter_direction_indirect(ray_dir, hit.normal, hit.roughness, hit.metallic, is_glass, hit.ior, hit.thin_walled, bounce_seed);
+            ray_dir = scatter_direction_indirect(ray_dir, hit.normal, hit.roughness, hit.metallic, is_glass, hit.ior, hit.thin_walled, is_coat, hit.clearcoat_roughness, bounce_seed);
             // Offset along whichever side of the surface the new ray leaves on,
             // so transmitted (refracted) rays are pushed inside, not back out.
             let offset_normal = select(-hit.normal, hit.normal, dot(ray_dir, hit.normal) >= 0.0);

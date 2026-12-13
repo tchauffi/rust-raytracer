@@ -49,6 +49,7 @@ pub struct GpuMaterial {
     /// x: transmission (probability of the glass lobe), y: index of refraction,
     /// z: thin-walled (1) or solid (0), w: unused.
     pub transmission: [f32; 4],
+    pub clearcoat: [f32; 4], // x: factor, y: roughness, zw: unused
 }
 
 #[repr(C)]
@@ -138,6 +139,12 @@ pub fn material_to_gpu(material: &Material) -> GpuMaterial {
             if material.thin_walled { 1.0 } else { 0.0 },
             0.0,
         ],
+        clearcoat: [
+            material.clearcoat as f32,
+            material.clearcoat_roughness as f32,
+            0.0,
+            0.0,
+        ],
     }
 }
 
@@ -147,7 +154,9 @@ pub fn material_to_gpu(material: &Material) -> GpuMaterial {
 /// over-weights metal for materials that are both; those are rare).
 fn dielectric_probability(material: &Material) -> f64 {
     match material.material_type {
-        MaterialType::Dielectric => material.transmission * (1.0 - material.metallic.clamp(0.0, 1.0)),
+        MaterialType::Dielectric => {
+            material.transmission * (1.0 - material.metallic.clamp(0.0, 1.0))
+        }
         _ => 0.0,
     }
 }
@@ -217,16 +226,28 @@ fn sphere_primitive(sphere: &Sphere, material: u32) -> BuildPrimitive {
     )
 }
 
+/// The primitives an acceleration structure is built over: every mesh triangle, then every
+/// sphere. Mesh `i` gets material index `i`, sphere `j` gets `meshes.len() + j`, matching the
+/// material table of [`build_geometry`].
+pub fn build_primitives(meshes: &[Mesh], spheres: &[Sphere]) -> Vec<BuildPrimitive> {
+    let mut primitives = Vec::new();
+    for (material, mesh) in meshes.iter().enumerate() {
+        mesh_primitives(mesh, material as u32, &mut primitives);
+    }
+    for (j, sphere) in spheres.iter().enumerate() {
+        primitives.push(sphere_primitive(sphere, (meshes.len() + j) as u32));
+    }
+    primitives
+}
+
 /// Packs every mesh and sphere into one primitive list with a single acceleration structure
 /// of kind `accel_kind` over all of it. Each mesh and sphere gets one entry in the material
 /// table.
 pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere], accel_kind: AccelKind) -> GpuGeometry {
     let mut materials = Vec::with_capacity(meshes.len() + spheres.len());
-    let mut primitives = Vec::new();
     let mut textures: Vec<Arc<TextureImage>> = Vec::new();
 
     for mesh in meshes {
-        let material = materials.len() as u32;
         let mut gpu_material = material_to_gpu(&mesh.material);
         if let Some(texture) = &mesh.base_color_texture {
             let layer = match textures.iter().position(|t| Arc::ptr_eq(t, texture)) {
@@ -239,13 +260,11 @@ pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere], accel_kind: AccelKind
             gpu_material.params[3] = layer as f32;
         }
         materials.push(gpu_material);
-        mesh_primitives(mesh, material, &mut primitives);
     }
     for sphere in spheres {
-        let material = materials.len() as u32;
         materials.push(material_to_gpu(&sphere.material));
-        primitives.push(sphere_primitive(sphere, material));
     }
+    let primitives = build_primitives(meshes, spheres);
 
     // Builders never see an empty scene; the traversals handle a primitive count of 0.
     let accel = if primitives.is_empty() {

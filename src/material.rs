@@ -25,6 +25,9 @@ pub struct Material {
     /// Thin-walled dielectric: light passes straight through without bending, as for a
     /// window pane modelled as a single sheet. glTF materials without `KHR_materials_volume`.
     pub thin_walled: bool,
+    /// Clearcoat
+    pub clearcoat: f64,
+    pub clearcoat_roughness: f64,
 }
 
 /// Index of refraction of glass, and the glTF default.
@@ -42,11 +45,21 @@ impl Material {
     /// the non-metallic part, index of refraction `ior`. See [`Material::thin_walled`].
     pub fn with_transmission(mut self, transmission: f64, ior: f64, thin_walled: bool) -> Self {
         self.transmission = transmission.clamp(0.0, 1.0);
-        self.ior = if ior.is_finite() && ior >= 1.0 { ior } else { DEFAULT_IOR };
+        self.ior = if ior.is_finite() && ior >= 1.0 {
+            ior
+        } else {
+            DEFAULT_IOR
+        };
         self.thin_walled = thin_walled;
         if self.transmission > 0.0 {
             self.material_type = MaterialType::Dielectric;
         }
+        self
+    }
+
+    pub fn with_clearcoat(mut self, clearcoat: f64, roughness: f64) -> Self {
+        self.clearcoat = clearcoat.clamp(0.0, 1.0);
+        self.clearcoat_roughness = roughness.clamp(0.0, 1.0);
         self
     }
 
@@ -60,6 +73,8 @@ impl Material {
             transmission: 0.0,
             ior: DEFAULT_IOR,
             thin_walled: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
         }
     }
 
@@ -73,6 +88,8 @@ impl Material {
             transmission: 0.0,
             ior: DEFAULT_IOR,
             thin_walled: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
         }
     }
 
@@ -86,6 +103,8 @@ impl Material {
             transmission: 1.0,
             ior: DEFAULT_IOR,
             thin_walled: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
         }
     }
 
@@ -104,6 +123,8 @@ impl Material {
             transmission: 0.0,
             ior: DEFAULT_IOR,
             thin_walled: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
         }
     }
 }

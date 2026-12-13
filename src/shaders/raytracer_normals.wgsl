@@ -36,6 +36,7 @@ struct Material {
     params: vec4<f32>, // x: roughness, y: metallic, z: material_type, w: unused
     emissive: vec4<f32>, // xyz: emitted radiance
     transmission: vec4<f32>, // x: transmission, y: ior, z: thin-walled (see raytracer.wgsl)
+    clearcoat: vec4<f32>,
 };
 
 struct HitInfo {

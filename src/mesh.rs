@@ -54,7 +54,8 @@ fn load_gltf_image<'s>(
             let gltf::image::Source::View { view, .. } = image.source() else {
                 return None;
             };
-            let bytes = buffer_data(view.buffer())?.get(view.offset()..view.offset() + view.length())?;
+            let bytes =
+                buffer_data(view.buffer())?.get(view.offset()..view.offset() + view.length())?;
             let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
             Some(Arc::new(TextureImage {
                 width: decoded.width(),
@@ -237,18 +238,17 @@ impl Mesh {
                 stack.push((child, world));
             }
             if let Some(gltf_camera) = node.camera()
-                && camera.as_ref().is_none_or(|(index, _)| node.index() < *index)
+                && camera
+                    .as_ref()
+                    .is_none_or(|(index, _)| node.index() < *index)
             {
                 camera = Some((node.index(), GltfCamera::from_node(&gltf_camera, &world)));
             }
             if let Some(mesh) = node.mesh() {
                 for primitive in mesh.primitives() {
-                    if let Some(loaded) = Self::from_gltf_primitive(
-                        &primitive,
-                        &world,
-                        buffer_data,
-                        &mut images,
-                    )? {
+                    if let Some(loaded) =
+                        Self::from_gltf_primitive(&primitive, &world, buffer_data, &mut images)?
+                    {
                         meshes.push(loaded);
                     }
                 }
@@ -327,7 +327,9 @@ impl Mesh {
             .transmission()
             .map_or(0.0, |t| t.transmission_factor() as f64);
         let material = if transmission > 0.0 {
-            let ior = gltf_material.ior().unwrap_or(crate::material::DEFAULT_IOR as f32) as f64;
+            let ior = gltf_material
+                .ior()
+                .unwrap_or(crate::material::DEFAULT_IOR as f32) as f64;
             let thin_walled = gltf_material
                 .volume()
                 .is_none_or(|volume| volume.thickness_factor() <= 0.0);
@@ -335,13 +337,21 @@ impl Mesh {
         } else {
             material
         };
-        let strength = primitive.material().emissive_strength().unwrap_or(1.0);
-        let [er, eg, eb] = primitive.material().emissive_factor();
+
+        let strength = gltf_material.emissive_strength().unwrap_or(1.0);
+        let [er, eg, eb] = gltf_material.emissive_factor();
         let material = material.with_emissive(Vec3::new(
             (er * strength) as f64,
             (eg * strength) as f64,
             (eb * strength) as f64,
         ));
+
+        let coat = gltf_material.extension_value("KHR_materials_clearcoat");
+        let coat_factor = |key: &str| coat.and_then(|c| c.get(key)).and_then(|v| v.as_f64());
+        let material = material.with_clearcoat(
+            coat_factor("clearcoatFactor").unwrap_or(0.0),
+            coat_factor("clearcoatRoughnessFactor").unwrap_or(0.0),
+        );
 
         let mut mesh = Mesh::new(vertices, faces, normals, texture_coords, material);
         if !mesh.texture_coords.is_empty() {
