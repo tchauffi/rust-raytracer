@@ -69,8 +69,6 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
             continue;
         }
 
-        pixel_metrics.traversal_steps = pixel_metrics.traversal_steps + 1u;
-
         // Leaf node handling
         // A node that contains primitives is a leaf node
         if (node.primitive_count > 0u) {

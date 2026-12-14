@@ -1,7 +1,5 @@
 //! Acceleration structure KdTree
 
-use std::ops::Bound;
-
 use bytemuck::{Pod, Zeroable};
 use crate::aabb::Aabb;
 use super::{AccelData, BuildPrimitive};

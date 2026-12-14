@@ -40,7 +40,7 @@ fn aabb_entry_distance(origin: vec3<f32>, inv_dir: vec3<f32>, bounds_min: vec3<f
     let tmin = max(max(min(t1.x, t2.x), min(t1.y, t2.y)), min(t1.z, t2.z));
     let tmax = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), max(t1.z, t2.z));
     if (tmax >= max(tmin, 0.0)) {
-        return  max(tmin, 0.0);
+        return max(tmin, 0.0);
     }
     return LARGE_DISTANCE;
 }
