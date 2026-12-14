@@ -9,23 +9,23 @@ struct OctreeNode {
     primitive_count: u32,
 };
 
-@group(0) @binding(4) var<storage, read> octree_data: array<u32>;
+@group(0) @binding(4) var<storage, read> octree_data: array<OctreeNode>;
 
 const OCTREE_MAX_STACK_SIZE: u32 = 64u;
 
-fn octree_node(i: u32) -> OctreeNode {
-    return OctreeNode(
-        octree_vec4(i*12u),
-        octree_vec4(i*12u+4u),
-        octree_data[i*12u+8u],
-        octree_data[i*12u+9u],
-        octree_data[i*12u+10u],
-        octree_data[i*12u+11u],
-    );
-}
-fn octree_vec4(w: u32) -> vec4<f32> {
-    return vec4<f32>(bitcast<f32>(octree_data[w]), bitcast<f32>(octree_data[w + 1u]), bitcast<f32>(octree_data[w + 2u]), bitcast<f32>(octree_data[w + 3u]));
-}
+//fn octree_node(i: u32) -> OctreeNode {
+//    return OctreeNode(
+//        octree_vec4(i*12u),
+//        octree_vec4(i*12u+4u),
+//        octree_data[i*12u+8u],
+//        octree_data[i*12u+9u],
+//        octree_data[i*12u+10u],
+//        octree_data[i*12u+11u],
+//    );
+//}
+//fn octree_vec4(w: u32) -> vec4<f32> {
+//    return vec4<f32>(bitcast<f32>(octree_data[w]), bitcast<f32>(octree_data[w + 1u]), bitcast<f32>(octree_data[w + 2u]), bitcast<f32>(octree_data[w + 3u]));
+//}
 
 fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     var closest_hit = no_hit();
@@ -39,8 +39,8 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     let inv_dir = 1.0 / safe_dir;
 
     // clip the ray to the scene bounds
-    let t1 = (octree_vec4(0u).xyz - origin) * inv_dir;
-    let t2 = (octree_vec4(4u).xyz - origin) * inv_dir;
+    let t1 = (octree_data[0u].min.xyz - origin) * inv_dir;
+    let t2 = (octree_data[0u].max.xyz - origin) * inv_dir;
     var t_min = max(max(max(min(t1.x, t2.x), min(t1.y, t2.y)), min(t1.z, t2.z)), 0.0);
     var t_max = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), max(t1.z, t2.z));
 
@@ -60,7 +60,7 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
         stack_size -= 1u;
 
         let node_index = stack[stack_size];
-        let node = octree_node(node_index);
+        let node = octree_data[node_index];
 
         let node_dist = aabb_entry_distance(origin, inv_dir, node.min.xyz, node.max.xyz);
         if node_dist < 0.0 {
@@ -77,8 +77,8 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
         // A node that contains primitives is a leaf node
         if node.primitive_count > 0u {
             for (var i = 0u; i < node.primitive_count; i++) {
-                let primitive_id = octree_data[index_offset + node.first_primitive + i];
-                let hit = intersect_primitive(origin, dir, primitives[primitive_id]);
+                //let primitive_id = octree_data[index_offset + node.first_primitive + i];
+                let hit = intersect_primitive(origin, dir, primitives[node.first_primitive + i]);
 
                 if hit.hit && hit.dist < closest_hit.dist {
                     closest_hit = hit;

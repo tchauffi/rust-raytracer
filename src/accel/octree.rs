@@ -4,6 +4,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use crate::aabb::Aabb;
+use crate::gpu_scene::GpuPrimitive;
 use super::{AccelData, BuildPrimitive};
 
 // Max depth of 21 in 3 dimensions fits nicely inside u64, so don't go higher than 21 here.
@@ -13,7 +14,7 @@ const MAX_LEAF_SIZE: usize = 4;
 
 struct MortonPrimitive {
     morton: u64,
-    primitive_index: u32,
+    primitive_index: usize,
     bounds: Aabb,
 }
 
@@ -35,35 +36,36 @@ pub fn build(primitives: &[BuildPrimitive]) -> AccelData {
     let bounds = primitives.iter().map(|p| p.bounds()).collect::<Aabb>();
 
     let mut nodes: Vec<GpuOctreeNode> = Vec::new();
-    let mut primitive_indices: Vec<u32> = Vec::new();
+    let mut ordered_primitives: Vec<GpuPrimitive> = Vec::new();
 
     let morton_primitives = sorted_morton_primitives(bounds, primitives);
 
     build_tree(
+        primitives,
         &morton_primitives,
         &mut nodes,
-        &mut primitive_indices,
+        &mut ordered_primitives,
         0,
         morton_primitives.len(),
         0,
     );
 
-    let mut data: Vec<u32> = Vec::with_capacity(nodes.len() * 12 + primitive_indices.len());
-    for n in &nodes {
-        data.extend(n.min.map(f32::to_bits));
-        data.extend(n.max.map(f32::to_bits));
-        data.push(n.child_mask);
-        data.push(n.first_child);
-        data.push(n.first_primitive);
-        data.push(n.primitive_count);
-    }
-    let index_offset = data.len() as u32;
-    data.extend(&primitive_indices);
+    //let mut data: Vec<u32> = Vec::with_capacity(nodes.len() * 12 + primitive_indices.len());
+    //for n in &nodes {
+    //    data.extend(n.min.map(f32::to_bits));
+    //    data.extend(n.max.map(f32::to_bits));
+    //    data.push(n.child_mask);
+    //    data.push(n.first_child);
+    //    data.push(n.first_primitive);
+    //    data.push(n.primitive_count);
+    //}
+    //let index_offset = data.len() as u32;
+    //data.extend(&primitive_indices);
 
     AccelData {
-        primitives: primitives.iter().map(|p| p.primitive).collect(),
-        data: bytemuck::cast_slice(&data).to_vec(),
-        info: [nodes.len() as u32, index_offset, 0, 0],
+        primitives: ordered_primitives,
+        data: bytemuck::cast_slice(&nodes).to_vec(),
+        info: [nodes.len() as u32, 0, 0, 0],
     }
 }
 
@@ -96,7 +98,7 @@ fn sorted_morton_primitives(bounds: Aabb, primitives: &[BuildPrimitive]) -> Vec<
 
         morton_primitives.push(MortonPrimitive {
             morton,
-            primitive_index: i as u32,
+            primitive_index: i,
             bounds: primitive.bounds(),
         });
     }
@@ -108,9 +110,10 @@ fn sorted_morton_primitives(bounds: Aabb, primitives: &[BuildPrimitive]) -> Vec<
 
 // Builds the octree recursively
 fn build_tree(
+    primitives: &[BuildPrimitive],
     mortons: &[MortonPrimitive],
     nodes: &mut Vec<GpuOctreeNode>,
-    primitive_indices: &mut Vec<u32>,
+    ordered_primitives: &mut Vec<GpuPrimitive>,
     start: usize,
     end: usize,
     level: u8,
@@ -126,10 +129,10 @@ fn build_tree(
             bounds = bounds.union(mortons[i].bounds);
         }
 
-        let first_primitive = primitive_indices.len() as u32;
+        let first_primitive = ordered_primitives.len() as u32;
 
         for i in start..end {
-            primitive_indices.push(mortons[i].primitive_index);
+            ordered_primitives.push(primitives[mortons[i].primitive_index].primitive);
         }
 
         let node_index = nodes.len() as u32;
@@ -189,9 +192,10 @@ fn build_tree(
             mask |= 1 << child_id;
 
             let (_, bounds) = build_tree(
+                primitives,
                 mortons,
                 nodes,
-                primitive_indices,
+                ordered_primitives,
                 begin,
                 finish,
                 level + 1,
