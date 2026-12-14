@@ -47,9 +47,6 @@ pub fn build(primitives: &[BuildPrimitive]) -> AccelData {
     let index_offset = data.len() as u32;
     data.extend(&primitive_indices);
 
-    //let printdata = &bounds;
-    //eprintln!("len: {}, data: {:?}", nodes.len(), printdata);
-
     AccelData {
         primitives: primitives.iter().map(|p| p.primitive).collect(),
         data: bytemuck::cast_slice(&data).to_vec(),

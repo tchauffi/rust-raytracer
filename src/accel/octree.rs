@@ -50,17 +50,10 @@ pub fn build(primitives: &[BuildPrimitive]) -> AccelData {
         0,
     );
 
-    //let mut data: Vec<u32> = Vec::with_capacity(nodes.len() * 12 + primitive_indices.len());
-    //for n in &nodes {
-    //    data.extend(n.min.map(f32::to_bits));
-    //    data.extend(n.max.map(f32::to_bits));
-    //    data.push(n.child_mask);
-    //    data.push(n.first_child);
-    //    data.push(n.first_primitive);
-    //    data.push(n.primitive_count);
-    //}
-    //let index_offset = data.len() as u32;
-    //data.extend(&primitive_indices);
+    let printdata = &bounds;
+    let num_leaves = nodes.iter().filter(|n| n.primitive_count > 0).count();
+    eprintln!("nodes: {}, leaves: {}, primitives: {}, o_primitives: {}, data: {:?}",
+              nodes.len(), num_leaves, primitives.len(), ordered_primitives.len(), printdata);
 
     AccelData {
         primitives: ordered_primitives,

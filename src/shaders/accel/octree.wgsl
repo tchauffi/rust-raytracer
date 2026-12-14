@@ -29,9 +29,8 @@ const OCTREE_MAX_STACK_SIZE: u32 = 64u;
 
 fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     var closest_hit = no_hit();
-    let primitive_count = scene.resolution.z;
     let node_count = scene.accel_info.x;
-    if (primitive_count == 0u || node_count == 0u) {
+    if (node_count == 0u) {
         return closest_hit;
     }
 
@@ -39,22 +38,21 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     let inv_dir = 1.0 / safe_dir;
 
     // clip the ray to the scene bounds
-    let t1 = (octree_data[0u].min.xyz - origin) * inv_dir;
-    let t2 = (octree_data[0u].max.xyz - origin) * inv_dir;
-    var t_min = max(max(max(min(t1.x, t2.x), min(t1.y, t2.y)), min(t1.z, t2.z)), 0.0);
-    var t_max = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), max(t1.z, t2.z));
+    //let t1 = (octree_data[0u].min.xyz - origin) * inv_dir;
+    //let t2 = (octree_data[0u].max.xyz - origin) * inv_dir;
+    //var t_min = max(max(max(min(t1.x, t2.x), min(t1.y, t2.y)), min(t1.z, t2.z)), 0.0);
+    //var t_max = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), max(t1.z, t2.z));
 
-    if (t_min > t_max) {
-        return closest_hit;
-    }
+    //if (t_min > t_max) {
+    //    return closest_hit;
+    //}
 
-    let index_offset = scene.accel_info.y;
     var stack: array<u32, OCTREE_MAX_STACK_SIZE>;
     stack[0] = 0u;
     var stack_size = 1u;
 
     loop {
-        if stack_size == 0u {
+        if (stack_size == 0u) {
             break;
         }
         stack_size -= 1u;
@@ -63,11 +61,11 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
         let node = octree_data[node_index];
 
         let node_dist = aabb_entry_distance(origin, inv_dir, node.min.xyz, node.max.xyz);
-        if node_dist < 0.0 {
+        if (node_dist < 0.0) {
             continue;
         }
         // Any node further away than closest hit can be skipped
-        if node_dist > closest_hit.dist {
+        if (node_dist > closest_hit.dist) {
             continue;
         }
 
@@ -75,16 +73,14 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
 
         // Leaf node handling
         // A node that contains primitives is a leaf node
-        if node.primitive_count > 0u {
+        if (node.primitive_count > 0u) {
             for (var i = 0u; i < node.primitive_count; i++) {
-                //let primitive_id = octree_data[index_offset + node.first_primitive + i];
                 let hit = intersect_primitive(origin, dir, primitives[node.first_primitive + i]);
 
-                if hit.hit && hit.dist < closest_hit.dist {
+                if (hit.hit && hit.dist < closest_hit.dist) {
                     closest_hit = hit;
                 }
             }
-            continue;
         }
 
         // We want to get the nearest nodes to the origin first
