@@ -11,7 +11,9 @@ struct OctreeNode {
 
 @group(0) @binding(4) var<storage, read> octree_data: array<OctreeNode>;
 
-const OCTREE_MAX_STACK_SIZE: u32 = 64u;
+// Each visited inner node pops one entry and pushes up to 8, so a depth-first walk of a tree
+// of depth MAX_DEPTH (21, see octree.rs) needs at most 21 * 7 + 1 = 148 entries.
+const OCTREE_MAX_STACK_SIZE: u32 = 148u;
 
 //fn octree_node(i: u32) -> OctreeNode {
 //    return OctreeNode(
@@ -58,14 +60,15 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
         stack_size -= 1u;
 
         let node_index = stack[stack_size];
-        let node = octree_data[node_index];
-
-        let node_dist = aabb_entry_distance(origin, inv_dir, node.min.xyz, node.max.xyz);
-        if (node_dist < 0.0) {
+        if (node_index >= node_count) {
             continue;
         }
-        // Any node further away than closest hit can be skipped
-        if (node_dist > closest_hit.dist) {
+        ray_counters.traversal_steps = ray_counters.traversal_steps + 1u;
+        let node = octree_data[node_index];
+
+        // Missed nodes (LARGE_DISTANCE) and nodes further away than the closest hit are skipped
+        let node_dist = aabb_entry_distance(origin, inv_dir, node.min.xyz, node.max.xyz);
+        if (node_dist >= closest_hit.dist) {
             continue;
         }
 
@@ -88,9 +91,9 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
         if (safe_dir.y < 0.0) { ray_octant |= 2u; }
         if (safe_dir.z < 0.0) { ray_octant |= 4u; }
 
-        // Put children on stack
-        for (var i = 0u; i < 8u; i++) {
-            let child_id = i ^ ray_octant;
+        // Put children on stack, farthest first so the nearest child is popped first
+        for (var j = 0u; j < 8u; j++) {
+            let child_id = (7u - j) ^ ray_octant;
 
             if ((node.child_mask & (1u << child_id)) == 0u) {
                 continue;
@@ -99,8 +102,10 @@ fn accel_trace(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
             let offset = child_offset(node.child_mask, child_id);
             let child_index = node.first_child + offset;
 
-            stack[stack_size] = child_index;
-            stack_size += 1u;
+            if (stack_size < OCTREE_MAX_STACK_SIZE) {
+                stack[stack_size] = child_index;
+                stack_size += 1u;
+            }
         }
     }
 

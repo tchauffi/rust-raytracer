@@ -40,11 +40,14 @@ pub fn build(primitives: &[BuildPrimitive]) -> AccelData {
 
     let morton_primitives = sorted_morton_primitives(bounds, primitives);
 
+    // Reserve the root, then fill it in.
+    nodes.push(GpuOctreeNode::zeroed());
     build_tree(
         primitives,
         &morton_primitives,
         &mut nodes,
         &mut ordered_primitives,
+        0,
         0,
         morton_primitives.len(),
         0,
@@ -101,16 +104,24 @@ fn sorted_morton_primitives(bounds: Aabb, primitives: &[BuildPrimitive]) -> Vec<
     morton_primitives
 }
 
-// Builds the octree recursively
+// Builds the octree recursively, writing the node for `mortons[start..end]` into the
+// already-reserved slot `nodes[node_index]`.
+//
+// The children of a node are stored contiguously (one slot per set bit of `child_mask`,
+// in child order), because the shader finds child `c` at
+// `first_child + popcount(child_mask & ((1 << c) - 1))`. So all child slots are reserved
+// before recursing into any of them; recursing first would put each child's subtree in
+// between its siblings.
 fn build_tree(
     primitives: &[BuildPrimitive],
     mortons: &[MortonPrimitive],
     nodes: &mut Vec<GpuOctreeNode>,
     ordered_primitives: &mut Vec<GpuPrimitive>,
+    node_index: usize,
     start: usize,
     end: usize,
     level: u8,
-) -> (u32, Aabb) {
+) -> Aabb {
     let primitive_count = end - start;
 
     // Stop dividing nodes if number of primitives becomes too small or depth gets too big
@@ -128,19 +139,17 @@ fn build_tree(
             ordered_primitives.push(primitives[mortons[i].primitive_index].primitive);
         }
 
-        let node_index = nodes.len() as u32;
-
-        // Push undivided node
-        nodes.push(GpuOctreeNode {
+        // Store undivided node
+        nodes[node_index] = GpuOctreeNode {
             min: [bounds.min.x as f32, bounds.min.y as f32, bounds.min.z as f32, 0.0],
             max: [bounds.max.x as f32, bounds.max.y as f32, bounds.max.z as f32, 0.0],
             child_mask: 0,
             first_child: 0,
             first_primitive,
             primitive_count: primitive_count as u32,
-        });
+        };
 
-        return (node_index, bounds);
+        return bounds;
     }
 
     let shift = 3 * (MAX_DEPTH - level - 1);
@@ -163,42 +172,37 @@ fn build_tree(
         ranges[child] = Some((range_start, i));
     }
 
-    let node_index = nodes.len() as u32;
-
-    // Push placeholder to reserve the space in the Vec, will be edited later
-    nodes.push(GpuOctreeNode {
-        min: [0.0, 0.0, 0.0, 0.0],
-        max: [0.0, 0.0, 0.0, 0.0],
-        child_mask: 0,
-        first_child: 0,
-        first_primitive: 0,
-        primitive_count: 0,
-    });
-
+    // Reserve one contiguous slot per non-empty child, to be filled in by the recursion.
     let mut mask = 0u32;
-    let first_child = nodes.len() as u32;
-    let mut child_bounds = None;
+    let first_child = nodes.len();
+    for (child_id, range) in ranges.iter().enumerate() {
+        if range.is_some() {
+            mask |= 1 << child_id;
+            nodes.push(GpuOctreeNode::zeroed());
+        }
+    }
+
+    let mut child_bounds: Option<Aabb> = None;
 
     // Recurse for every child node
-    for child_id in 0..8 {
-        if let Some((begin, finish)) = ranges[child_id] {
-            mask |= 1 << child_id;
+    let mut slot = first_child;
+    for &(begin, finish) in ranges.iter().flatten() {
+        let bounds = build_tree(
+            primitives,
+            mortons,
+            nodes,
+            ordered_primitives,
+            slot,
+            begin,
+            finish,
+            level + 1,
+        );
+        slot += 1;
 
-            let (_, bounds) = build_tree(
-                primitives,
-                mortons,
-                nodes,
-                ordered_primitives,
-                begin,
-                finish,
-                level + 1,
-            );
-
-            child_bounds = Some(match child_bounds {
-                None => bounds,
-                Some(existing) => bounds.union(existing),
-            });
-        }
+        child_bounds = Some(match child_bounds {
+            None => bounds,
+            Some(existing) => bounds.union(existing),
+        });
     }
 
     let bounds = child_bounds.unwrap();
@@ -208,12 +212,12 @@ fn build_tree(
         min: [bounds.min.x as f32, bounds.min.y as f32, bounds.min.z as f32, 0.0],
         max: [bounds.max.x as f32, bounds.max.y as f32, bounds.max.z as f32, 0.0],
         child_mask: mask,
-        first_child,
+        first_child: first_child as u32,
         first_primitive: 0,
         primitive_count: 0,
     };
 
-    (node_index, bounds)
+    bounds
 }
 
 // Convert our f64 coordinates to u32 for Morton
